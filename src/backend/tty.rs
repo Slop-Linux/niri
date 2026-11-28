@@ -103,6 +103,8 @@ pub struct Tty {
     update_output_config_on_resume: bool,
     // Whether the debug tinting is enabled.
     debug_tint: bool,
+    // The primary renderer was lost to a GPU reset and its recreation is queued.
+    renderer_lost: bool,
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
 }
 
@@ -511,6 +513,7 @@ impl Tty {
             dmabuf_global: None,
             update_output_config_on_resume: false,
             debug_tint: false,
+            renderer_lost: false,
             ipc_outputs: Arc::new(Mutex::new(HashMap::new())),
         })
     }
@@ -826,38 +829,9 @@ impl Tty {
             let render_node = self.primary_render_node;
             debug!("initializing the primary renderer");
 
-            let mut renderer = self
-                .gpu_manager
-                .single_renderer(&render_node)
-                .context("error creating renderer")?;
-
-            if let Err(err) = renderer.bind_wl_display(&niri.display_handle) {
-                // wl_drm is on its way out so this is expected on most modern distros.
-                trace!("error binding legacy EGL to wl_display: {err}");
-            } else {
-                debug!("bound legacy EGL to wl_display");
-            }
-
-            let gles_renderer = renderer.as_gles_renderer();
-            resources::init(gles_renderer);
-            shaders::init(gles_renderer);
-
-            let config = self.config.borrow();
-            if let Some(src) = config.animations.window_resize.custom_shader.as_deref() {
-                shaders::set_custom_resize_program(gles_renderer, Some(src));
-            }
-            if let Some(src) = config.animations.window_close.custom_shader.as_deref() {
-                shaders::set_custom_close_program(gles_renderer, Some(src));
-            }
-            if let Some(src) = config.animations.window_open.custom_shader.as_deref() {
-                shaders::set_custom_open_program(gles_renderer, Some(src));
-            }
-            drop(config);
-
-            niri.update_shaders();
+            let primary_formats = self.init_primary_renderer(niri)?;
 
             // Create the dmabuf global.
-            let primary_formats = renderer.dmabuf_formats();
             let default_feedback =
                 DmabufFeedbackBuilder::new(render_node.dev_id(), primary_formats.clone())
                     .build()
@@ -937,6 +911,123 @@ impl Tty {
         self.device_changed(device_id, niri, true);
 
         Ok(())
+    }
+
+    /// Sets up niri's state in the primary renderer (wl_drm, resources, shaders) and returns its
+    /// dmabuf formats.
+    fn init_primary_renderer(&mut self, niri: &mut Niri) -> anyhow::Result<FormatSet> {
+        let mut renderer = self
+            .gpu_manager
+            .single_renderer(&self.primary_render_node)
+            .context("error creating renderer")?;
+
+        if let Err(err) = renderer.bind_wl_display(&niri.display_handle) {
+            // wl_drm is on its way out so this is expected on most modern distros.
+            trace!("error binding legacy EGL to wl_display: {err}");
+        } else {
+            debug!("bound legacy EGL to wl_display");
+        }
+
+        let gles_renderer = renderer.as_gles_renderer();
+        resources::init(gles_renderer);
+        shaders::init(gles_renderer);
+
+        let config = self.config.borrow();
+        if let Some(src) = config.animations.window_resize.custom_shader.as_deref() {
+            shaders::set_custom_resize_program(gles_renderer, Some(src));
+        }
+        if let Some(src) = config.animations.window_close.custom_shader.as_deref() {
+            shaders::set_custom_close_program(gles_renderer, Some(src));
+        }
+        if let Some(src) = config.animations.window_open.custom_shader.as_deref() {
+            shaders::set_custom_open_program(gles_renderer, Some(src));
+        }
+        drop(config);
+
+        niri.update_shaders();
+
+        Ok(renderer.dmabuf_formats())
+    }
+
+    /// Recreates the primary renderer after its GL context was lost to a GPU reset.
+    ///
+    /// Zink reports the VK_ERROR_DEVICE_LOST of its Vulkan device as a context reset, and the
+    /// device stays lost for the whole zink screen. EGL on GBM renders through the DRI screen of
+    /// the GBM device, so the GBM devices on the primary render node are recreated on their DRM
+    /// fds: a new GBM device gives a new zink screen and Vulkan device, then a new EGLDisplay,
+    /// context and renderer. Outputs, DRM surfaces, the dmabuf global and all client state stay.
+    /// The new renderer has a new ContextId, so client buffers are imported again on the next
+    /// frame and niri's own textures are rebuilt.
+    fn recover_lost_renderer(&mut self, niri: &mut Niri) {
+        let _span = tracy_client::span!("Tty::recover_lost_renderer");
+
+        self.renderer_lost = false;
+        let render_node = self.primary_render_node;
+        warn!("the primary renderer was lost to a GPU reset, recreating it");
+
+        if let Ok(mut renderer) = self.gpu_manager.single_renderer(&render_node) {
+            renderer.unbind_wl_display();
+        }
+        self.gpu_manager.as_mut().remove_node(&render_node);
+        // Re-enumerate so that the lost renderer and its EGLDisplay are dropped.
+        let _ = self.gpu_manager.devices();
+
+        let gbm_flags = GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT;
+        let mut primary_gbm = None;
+        for device in self.devices.values_mut() {
+            if device.render_node != Some(render_node) {
+                continue;
+            }
+
+            let gbm = match GbmDevice::new(device.drm.device_fd().clone()) {
+                Ok(gbm) => gbm,
+                Err(err) => {
+                    warn!("error recreating the GBM device: {err:?}");
+                    return;
+                }
+            };
+            device.gbm = gbm.clone();
+            device.allocator = GbmAllocator::new(gbm.clone(), gbm_flags);
+            for surface in device.surfaces.values_mut() {
+                surface.compositor.set_allocator(
+                    device.allocator.clone(),
+                    GbmFramebufferExporter::new(gbm.clone(), device.render_node.into()),
+                    Some(gbm.clone()),
+                );
+            }
+            primary_gbm.get_or_insert(gbm);
+        }
+        let Some(primary_gbm) = primary_gbm else {
+            warn!("no device of the primary render node is left");
+            return;
+        };
+
+        // Display-only devices allocate on the primary device.
+        for device in self.devices.values_mut() {
+            if device.render_node.is_some() {
+                continue;
+            }
+            device.allocator = GbmAllocator::new(primary_gbm.clone(), gbm_flags);
+            for surface in device.surfaces.values_mut() {
+                surface.compositor.set_allocator(
+                    device.allocator.clone(),
+                    GbmFramebufferExporter::new(device.gbm.clone(), device.render_node.into()),
+                    None,
+                );
+            }
+        }
+
+        if let Err(err) = self.gpu_manager.as_mut().add_node(render_node, primary_gbm) {
+            warn!("error adding the recreated render node to the GPU manager: {err:?}");
+            return;
+        }
+        if let Err(err) = self.init_primary_renderer(niri) {
+            warn!("error recreating the primary renderer: {err:?}");
+            return;
+        }
+
+        info!("recreated the primary renderer");
+        niri.queue_redraw_all();
     }
 
     fn device_changed(&mut self, device_id: dev_t, niri: &mut Niri, cleanup: bool) {
@@ -1997,6 +2088,14 @@ impl Tty {
             Err(err) => {
                 // Can fail if we switched to a different TTY.
                 warn!("error rendering frame: {err}");
+
+                // A GPU reset lost the GL context: recreate the renderer outside of the redraw.
+                if renderer.as_gles_renderer().is_context_lost() && !self.renderer_lost {
+                    self.renderer_lost = true;
+                    niri.event_loop.insert_idle(|state| {
+                        state.backend.tty().recover_lost_renderer(&mut state.niri);
+                    });
+                }
             }
         }
 
