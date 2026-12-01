@@ -3080,13 +3080,10 @@ fn surface_dmabuf_feedback(
         )
         .build()?;
 
-    // If this is the primary node surface, send scanout formats in both tranches to avoid
-    // duplication.
-    let render = if surface_render_node == Some(primary_render_node) {
-        scanout.clone()
-    } else {
-        builder.build()?
-    };
+    // The planes scan out only linear buffers, while composited clients are cheaper in the
+    // renderer's compressed tiled layout: only surfaces that could be scanned out get the scanout
+    // tranches.
+    let render = builder.build()?;
 
     Ok(SurfaceDmabufFeedback { render, scanout })
 }
