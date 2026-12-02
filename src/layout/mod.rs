@@ -2621,8 +2621,9 @@ impl<W: LayoutElement> Layout<W> {
                             .find(|ws| ws.id() == ws_id)
                             .unwrap();
                         // As far as the DnD scroll gesture is concerned, the workspace spans across
-                        // the whole monitor horizontally.
-                        let ws_pos = Point::from((0., geo.loc.y));
+                        // the whole monitor vertically.
+                        let ws_pos = Point::from((geo.loc.x, 0.));
+
                         scrolled |=
                             ws.dnd_scroll_gesture_scroll(pos_within_output - ws_pos, 1. / zoom);
                     }
@@ -3606,7 +3607,7 @@ impl<W: LayoutElement> Layout<W> {
 
     pub fn workspace_switch_gesture_update(
         &mut self,
-        delta_y: f64,
+        delta_x: f64,
         timestamp: Duration,
         is_touchpad: bool,
     ) -> Option<Option<Output>> {
@@ -3617,7 +3618,7 @@ impl<W: LayoutElement> Layout<W> {
 
         for monitor in monitors {
             if let Some(refresh) =
-                monitor.workspace_switch_gesture_update(delta_y, timestamp, is_touchpad)
+                monitor.workspace_switch_gesture_update(delta_x, timestamp, is_touchpad)
             {
                 if refresh {
                     return Some(Some(monitor.output.clone()));

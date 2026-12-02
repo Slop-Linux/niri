@@ -3317,9 +3317,11 @@ impl State {
                     .overview_scroll_swipe_gesture
                     .update(horizontal, vertical);
                 let is_vertical = self.niri.overview_scroll_swipe_gesture.is_vertical();
+                // The workspace strip runs left to right: sideways scrolling moves along it, and
+                // vertical scrolling scrolls the columns of the workspace under the cursor.
 
                 if action.end() {
-                    if is_vertical {
+                    if !is_vertical {
                         redraw |= self
                             .niri
                             .layout
@@ -3334,7 +3336,7 @@ impl State {
                     }
                 } else {
                     // Maybe begin, then update.
-                    if is_vertical {
+                    if !is_vertical {
                         if action.begin() {
                             if let Some(output) = self.niri.output_under_cursor() {
                                 self.niri
@@ -3347,7 +3349,7 @@ impl State {
                         let res = self
                             .niri
                             .layout
-                            .workspace_switch_gesture_update(vertical, timestamp, true);
+                            .workspace_switch_gesture_update(horizontal, timestamp, true);
                         if let Some(Some(_)) = res {
                             redraw = true;
                         }
@@ -3370,7 +3372,7 @@ impl State {
                         let res = self
                             .niri
                             .layout
-                            .view_offset_gesture_update(horizontal, timestamp, true);
+                            .view_offset_gesture_update(vertical, timestamp, true);
                         if let Some(Some(_)) = res {
                             redraw = true;
                         }
@@ -3385,7 +3387,7 @@ impl State {
             } else {
                 let mut redraw = false;
                 if self.niri.overview_scroll_swipe_gesture.reset() {
-                    if self.niri.overview_scroll_swipe_gesture.is_vertical() {
+                    if !self.niri.overview_scroll_swipe_gesture.is_vertical() {
                         redraw |= self
                             .niri
                             .layout
@@ -3846,14 +3848,11 @@ impl State {
             return;
         }
 
-        if event.fingers() == 3 {
-            self.niri.gesture_swipe_3f_cumulative = Some((0., 0.));
-
-            // We handled this event.
-            return;
-        } else if event.fingers() == 4 {
-            self.niri.layout.overview_gesture_begin();
-            self.niri.queue_redraw_all();
+        // Three fingers belong to libinput's three-finger drag (apply_libinput_settings), so
+        // the compositor gestures are on four fingers, as on macOS: sideways switches the
+        // workspace, up and down opens and closes the overview (Mission Control).
+        if event.fingers() == 4 {
+            self.niri.gesture_swipe_4f_cumulative = Some((0., 0.));
 
             // We handled this event.
             return;
@@ -3902,63 +3901,37 @@ impl State {
             }
         }
 
-        let is_overview_open = self.niri.layout.is_overview_open();
+        let mut handled = false;
 
-        if let Some((cx, cy)) = &mut self.niri.gesture_swipe_3f_cumulative {
+        if let Some((cx, cy)) = &mut self.niri.gesture_swipe_4f_cumulative {
             *cx += delta_x;
             *cy += delta_y;
+            handled = true;
 
             // Check if the gesture moved far enough to decide. Threshold copied from GNOME Shell.
             let (cx, cy) = (*cx, *cy);
             if cx * cx + cy * cy >= 16. * 16. {
-                self.niri.gesture_swipe_3f_cumulative = None;
+                self.niri.gesture_swipe_4f_cumulative = None;
 
-                if let Some(output) = self.niri.output_under_cursor() {
-                    if cx.abs() > cy.abs() {
-                        let output_ws = if is_overview_open {
-                            self.niri.workspace_under_cursor(true)
-                        } else {
-                            // We don't want to accidentally "catch" the wrong workspace during
-                            // animations.
-                            self.niri.output_under_cursor().and_then(|output| {
-                                let mon = self.niri.layout.monitor_for_output(&output)?;
-                                Some((output, mon.active_workspace_ref()))
-                            })
-                        };
-
-                        if let Some((output, ws)) = output_ws {
-                            let ws_idx = self.niri.layout.find_workspace_by_id(ws.id()).unwrap().0;
-                            self.niri
-                                .layout
-                                .view_offset_gesture_begin(&output, Some(ws_idx), true);
-                        }
-                    } else {
+                if cx.abs() > cy.abs() {
+                    if let Some(output) = self.niri.output_under_cursor() {
                         self.niri
                             .layout
                             .workspace_switch_gesture_begin(&output, true);
                     }
+                } else {
+                    self.niri.layout.overview_gesture_begin();
+                    self.niri.queue_redraw_all();
                 }
             }
         }
 
         let timestamp = Duration::from_micros(event.time());
 
-        let mut handled = false;
         let res = self
             .niri
             .layout
-            .workspace_switch_gesture_update(delta_y, timestamp, true);
-        if let Some(output) = res {
-            if let Some(output) = output {
-                self.niri.queue_redraw(&output);
-            }
-            handled = true;
-        }
-
-        let res = self
-            .niri
-            .layout
-            .view_offset_gesture_update(delta_x, timestamp, true);
+            .workspace_switch_gesture_update(delta_x, timestamp, true);
         if let Some(output) = res {
             if let Some(output) = output {
                 self.niri.queue_redraw(&output);
@@ -3998,20 +3971,15 @@ impl State {
     }
 
     fn on_gesture_swipe_end<I: InputBackend>(&mut self, event: I::GestureSwipeEndEvent) {
-        self.niri.gesture_swipe_3f_cumulative = None;
+        // A four-finger swipe that ended before it chose a direction is still ours.
+        let mut handled = self.niri.gesture_swipe_4f_cumulative.take().is_some();
 
-        let mut handled = false;
         let res = self.niri.layout.workspace_switch_gesture_end(Some(true));
         if let Some(output) = res {
             self.niri.queue_redraw(&output);
             handled = true;
         }
 
-        let res = self.niri.layout.view_offset_gesture_end(Some(true));
-        if let Some(output) = res {
-            self.niri.queue_redraw(&output);
-            handled = true;
-        }
 
         let res = self.niri.layout.overview_gesture_end();
         if res {
@@ -4794,8 +4762,13 @@ pub fn apply_libinput_settings(config: &niri_config::Input, device: &mut input::
         let _ = device.config_accel_set_speed(c.accel_speed.0);
         let _ = device.config_left_handed_set(c.left_handed);
         let _ = device.config_middle_emulation_set_enabled(c.middle_emulation);
+        // macOS three-finger drag: three fingers down press the left button and their motion
+        // drags; libinput then sends no three-finger swipes, and the workspace and overview
+        // gestures are on four fingers (on_gesture_swipe_begin).
+        let _ = device.config_3fg_drag_set_enabled(input::ThreeFingerDragState::EnabledThreeFinger);
 
         if let Some(drag) = c.drag {
+
             let _ = device.config_tap_set_drag_enabled(drag);
         } else {
             let default = device.config_tap_default_drag_enabled();
