@@ -4411,12 +4411,44 @@ impl Niri {
                 }};
             }
 
+            // The overview's Spaces bar: each thumbnail with its windows, the bottom and
+            // background layers (the wallpaper) and the workspace background, over the frame of
+            // the active one. Its layer elements take their own namespaces, apart from the full
+            // size workspaces'.
+            let strip_zoom = mon.overview_strip_zoom();
+            for (ws, geo) in mon.overview_strip_with_geo() {
+                macro_rules! process_strip {
+                    () => {{
+                        &mut |elem| {
+                            if let Some(elem) =
+                                scale_relocate_crop(elem, output_scale, strip_zoom, geo)
+                            {
+                                push(elem.into());
+                            }
+                        }
+                    }};
+                }
+
+                mon.render_overview_strip_windows(ctx.r(), ws, geo, &mut |elem| push(elem.into()));
+
+                let ns = Some(usize::MAX - ws.id().get() as usize);
+                let xray_pos = XrayPos::new(geo.loc, strip_zoom);
+                push_normal_from_layer!(Layer::Bottom, ns, xray_pos, process_strip!());
+                push_normal_from_layer!(Layer::Background, ns, xray_pos, process_strip!());
+                process_strip!()(ws.render_background());
+
+                if let Some(elem) = mon.render_overview_strip_frame(ws, geo) {
+                    push(elem.into());
+                }
+            }
+
             for (ws, geo) in mon.workspaces_with_render_geo() {
                 let ns = Some(ws.id().get() as usize);
                 let xray_pos = XrayPos::new(geo.loc, zoom);
                 push_popups_from_layer!(Layer::Bottom, ns, xray_pos, process!(geo));
                 push_popups_from_layer!(Layer::Background, ns, xray_pos, process!(geo));
             }
+
 
             mon.render_workspaces(ctx.r(), focus_ring, &mut |elem| push(elem.into()));
 

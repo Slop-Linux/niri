@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use niri_config::{CornerRadius, LayoutPart};
+use smithay::backend::renderer::element::Kind;
 use smithay::backend::renderer::element::utils::{
     CropRenderElement, Relocate, RelocateRenderElement, RescaleRenderElement,
 };
@@ -23,7 +24,7 @@ use crate::input::swipe_tracker::SwipeTracker;
 use crate::niri_render_elements;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::shadow::ShadowRenderElement;
-use crate::render_helpers::solid_color::SolidColorRenderElement;
+use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::xray::XrayPos;
 use crate::render_helpers::RenderCtx;
 use crate::rubber_band::RubberBand;
@@ -31,6 +32,15 @@ use crate::utils::transaction::Transaction;
 use crate::utils::{
     output_size, round_logical_in_physical, round_logical_in_physical_max1, ResizeEdge,
 };
+
+/// The overview's Spaces bar, as macOS Mission Control: a thumbnail of every workspace in a row
+/// along the top. Thumbnail zoom (it shrinks further when the row would not fit in 90% of the
+/// width), gap between thumbnails as a share of the view width, distance below the working area
+/// top as a share of the view height, and the frame drawn around the active workspace's one.
+const OVERVIEW_STRIP_ZOOM: f64 = 0.12;
+const OVERVIEW_STRIP_GAP: f64 = 0.015;
+const OVERVIEW_STRIP_MARGIN: f64 = 0.02;
+const OVERVIEW_STRIP_FRAME: f64 = 3.;
 
 /// Amount of touchpad movement to scroll the height of one workspace.
 const WORKSPACE_GESTURE_MOVEMENT: f64 = 300.;
@@ -76,6 +86,8 @@ pub struct Monitor<W: LayoutElement> {
     insert_hint_element: InsertHintElement,
     /// Location to render the insert hint element.
     insert_hint_render_loc: Option<InsertHintRenderLoc>,
+    /// Frame behind the active workspace's thumbnail in the overview's Spaces bar.
+    overview_strip_frame: SolidColorBuffer,
     /// Whether the overview is open.
     pub(super) overview_open: bool,
     /// Progress of the overview zoom animation, 1 is fully in overview.
@@ -339,6 +351,10 @@ impl<W: LayoutElement> Monitor<W> {
             insert_hint: None,
             insert_hint_element: InsertHintElement::new(options.layout.insert_hint),
             insert_hint_render_loc: None,
+            overview_strip_frame: SolidColorBuffer::new(
+                Size::default(),
+                niri_config::Color::new_unpremul(1., 1., 1., 0.9),
+            ),
             overview_open: false,
             overview_progress: None,
             workspace_switch: None,
@@ -1104,20 +1120,27 @@ impl<W: LayoutElement> Monitor<W> {
             }
         }
 
+        let frame = Size::from((OVERVIEW_STRIP_FRAME, OVERVIEW_STRIP_FRAME)).upscale(2.);
+        let thumbnail = self.workspace_size(self.overview_strip_zoom());
+        self.overview_strip_frame.resize(thumbnail + frame);
+
         self.insert_hint_render_loc = None;
         if let Some(hint) = &self.insert_hint {
             match hint.workspace {
                 InsertWorkspace::Existing(ws_id) => {
                     if let Some(ws) = self.workspaces.iter().find(|ws| ws.id() == ws_id) {
-                        if let Some(mut area) = ws.insert_hint_area(hint.position) {
+                        // A workspace that is only a Spaces bar thumbnail takes the window
+                        // without a hint.
+                        if let (Some(mut area), Some(ws_geo)) =
+                            (ws.insert_hint_area(hint.position), insert_hint_ws_geo)
+                        {
                             let scale = ws.scale().fractional_scale();
                             let view_size = ws.view_size();
 
                             // Make sure the hint is at least partially visible.
                             if matches!(hint.position, InsertPosition::NewColumn(_)) {
                                 let zoom = self.overview_zoom();
-                                let geo = insert_hint_ws_geo.unwrap();
-                                let geo = geo.downscale(zoom);
+                                let geo = ws_geo.downscale(zoom);
 
                                 area.loc.x = area.loc.x.max(-geo.loc.x - area.size.w / 2.);
                                 area.loc.x =
@@ -1504,6 +1527,99 @@ impl<W: LayoutElement> Monitor<W> {
         })
     }
 
+    pub fn overview_strip_zoom(&self) -> f64 {
+        let n = self.workspaces.len() as f64;
+        let gap = self.view_size.w * OVERVIEW_STRIP_GAP;
+        let fit = (self.view_size.w * 0.9 - (n - 1.) * gap) / (n * self.view_size.w);
+        OVERVIEW_STRIP_ZOOM.min(fit)
+    }
+
+    /// Thumbnails of the Spaces bar, while the overview is open or animating. The row slides
+    /// down from above the output as the overview opens.
+    pub fn overview_strip_with_geo(
+        &self,
+    ) -> impl Iterator<Item = (&Workspace<W>, Rectangle<f64, Logical>)> {
+        let progress = self.overview_progress.as_ref().map(|p| p.clamped_value().clamp(0., 1.));
+        let scale = self.scale.fractional_scale();
+        let size = self.workspace_size(self.overview_strip_zoom());
+        let gap = round_logical_in_physical(scale, self.view_size.w * OVERVIEW_STRIP_GAP);
+
+        let n = self.workspaces.len() as f64;
+        let x = (self.view_size.w - (n * size.w + (n - 1.) * gap)) / 2.;
+        let y_open = self.working_area.loc.y + self.view_size.h * OVERVIEW_STRIP_MARGIN;
+        let y = progress.map_or(0., |p| -size.h + (y_open + size.h) * p);
+
+        let count = if progress.is_some() { self.workspaces.len() } else { 0 };
+        self.workspaces[..count]
+            .iter()
+            .enumerate()
+            .map(move |(idx, ws)| {
+                let loc = Point::from((x + idx as f64 * (size.w + gap), y));
+                let loc = loc.to_physical_precise_round(scale).to_logical(scale);
+                (ws, Rectangle::new(loc, size))
+            })
+    }
+
+    fn overview_strip_under(
+        &self,
+        pos_within_output: Point<f64, Logical>,
+    ) -> Option<(&Workspace<W>, Rectangle<f64, Logical>)> {
+        if !self.overview_open {
+            return None;
+        }
+        self.overview_strip_with_geo()
+            .find(|(_, geo)| geo.contains(pos_within_output))
+    }
+
+    /// Windows of a Spaces bar thumbnail.
+    pub fn render_overview_strip_windows<R: NiriRenderer>(
+        &self,
+        mut ctx: RenderCtx<R>,
+        ws: &Workspace<W>,
+        geo: Rectangle<f64, Logical>,
+        push: &mut dyn FnMut(MonitorRenderElement<R>),
+    ) {
+        let scale = self.scale.fractional_scale();
+        let zoom = self.overview_strip_zoom();
+        let crop_bounds = Rectangle::from_size(self.view_size.to_physical_precise_ceil(scale));
+        let loc = geo.loc.to_physical_precise_round(scale);
+
+        let push = &mut |elem| {
+            if let Some(elem) = CropRenderElement::from_element(elem, scale, crop_bounds) {
+                let elem = MonitorInnerRenderElement::from(elem);
+                let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), zoom);
+                push(RelocateRenderElement::from_element(elem, loc, Relocate::Relative));
+            }
+        };
+
+        let xray_pos = XrayPos::new(geo.loc, zoom);
+        ws.render_floating(ctx.r(), xray_pos, false, push);
+        ws.render_scrolling(ctx.r(), xray_pos, false, push);
+    }
+
+    /// The frame behind the active workspace's thumbnail.
+    pub fn render_overview_strip_frame<R: NiriRenderer>(
+        &self,
+        ws: &Workspace<W>,
+        geo: Rectangle<f64, Logical>,
+    ) -> Option<MonitorRenderElement<R>> {
+        if ws.id() != self.workspaces[self.active_workspace_idx].id() {
+            return None;
+        }
+        let scale = self.scale.fractional_scale();
+        let elem = SolidColorRenderElement::from_buffer(
+            &self.overview_strip_frame,
+            Point::new(0., 0.),
+            1.,
+            Kind::Unspecified,
+        );
+        let elem = MonitorInnerRenderElement::SolidColor(elem);
+        let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), 1.);
+        let loc = geo.loc - Point::from((OVERVIEW_STRIP_FRAME, OVERVIEW_STRIP_FRAME));
+        let loc = loc.to_physical_precise_round(scale);
+        Some(RelocateRenderElement::from_element(elem, loc, Relocate::Relative))
+    }
+
     pub fn workspaces_with_render_geo(
         &self,
     ) -> impl Iterator<Item = (&Workspace<W>, Rectangle<f64, Logical>)> {
@@ -1542,6 +1658,10 @@ impl<W: LayoutElement> Monitor<W> {
         &self,
         pos_within_output: Point<f64, Logical>,
     ) -> Option<(&Workspace<W>, Rectangle<f64, Logical>)> {
+        if let Some(thumbnail) = self.overview_strip_under(pos_within_output) {
+            return Some(thumbnail);
+        }
+
         let (ws, geo) = self.workspaces_with_render_geo().find_map(|(ws, geo)| {
             // Extend height to entire output.
             let loc = Point::from((geo.loc.x, 0.));
@@ -1557,11 +1677,20 @@ impl<W: LayoutElement> Monitor<W> {
         &self,
         pos_within_output: Point<f64, Logical>,
     ) -> Option<&Workspace<W>> {
+        if let Some((ws, _)) = self.overview_strip_under(pos_within_output) {
+            return Some(ws);
+        }
+
         self.workspaces_with_render_geo()
             .find_map(|(ws, geo)| geo.contains(pos_within_output).then_some(ws))
     }
 
     pub fn window_under(&self, pos_within_output: Point<f64, Logical>) -> Option<(&W, HitType)> {
+        // A Spaces bar thumbnail is picked as a whole.
+        if self.overview_strip_under(pos_within_output).is_some() {
+            return None;
+        }
+
         let (ws, geo) = self.workspace_under(pos_within_output)?;
 
         if self.overview_progress.is_some() {
@@ -1590,9 +1719,15 @@ impl<W: LayoutElement> Monitor<W> {
         &self,
         pos_within_output: Point<f64, Logical>,
     ) -> (InsertWorkspace, Rectangle<f64, Logical>) {
+        // Dropping on a Spaces bar thumbnail moves the window to that workspace.
+        if let Some((ws, geo)) = self.overview_strip_under(pos_within_output) {
+            return (InsertWorkspace::Existing(ws.id()), geo);
+        }
+
         let mut iter = self.workspaces_with_render_geo_idx();
 
         let dummy = Rectangle::default();
+
 
         // Monitors always have at least one workspace.
         let ((idx, ws), geo) = iter.next().unwrap();
