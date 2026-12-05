@@ -3846,14 +3846,11 @@ impl State {
             return;
         }
 
-        if event.fingers() == 3 {
-            self.niri.gesture_swipe_3f_cumulative = Some((0., 0.));
-
-            // We handled this event.
-            return;
-        } else if event.fingers() == 4 {
-            self.niri.layout.overview_gesture_begin();
-            self.niri.queue_redraw_all();
+        // Three fingers belong to libinput's three-finger drag (apply_libinput_settings), so
+        // the compositor swipe is on four fingers: up and down switches the workspace, sideways
+        // scrolls the columns.
+        if event.fingers() == 4 {
+            self.niri.gesture_swipe_4f_cumulative = Some((0., 0.));
 
             // We handled this event.
             return;
@@ -3904,14 +3901,14 @@ impl State {
 
         let is_overview_open = self.niri.layout.is_overview_open();
 
-        if let Some((cx, cy)) = &mut self.niri.gesture_swipe_3f_cumulative {
+        if let Some((cx, cy)) = &mut self.niri.gesture_swipe_4f_cumulative {
             *cx += delta_x;
             *cy += delta_y;
 
             // Check if the gesture moved far enough to decide. Threshold copied from GNOME Shell.
             let (cx, cy) = (*cx, *cy);
             if cx * cx + cy * cy >= 16. * 16. {
-                self.niri.gesture_swipe_3f_cumulative = None;
+                self.niri.gesture_swipe_4f_cumulative = None;
 
                 if let Some(output) = self.niri.output_under_cursor() {
                     if cx.abs() > cy.abs() {
@@ -3998,7 +3995,7 @@ impl State {
     }
 
     fn on_gesture_swipe_end<I: InputBackend>(&mut self, event: I::GestureSwipeEndEvent) {
-        self.niri.gesture_swipe_3f_cumulative = None;
+        self.niri.gesture_swipe_4f_cumulative = None;
 
         let mut handled = false;
         let res = self.niri.layout.workspace_switch_gesture_end(Some(true));
@@ -4794,6 +4791,10 @@ pub fn apply_libinput_settings(config: &niri_config::Input, device: &mut input::
         let _ = device.config_accel_set_speed(c.accel_speed.0);
         let _ = device.config_left_handed_set(c.left_handed);
         let _ = device.config_middle_emulation_set_enabled(c.middle_emulation);
+        // macOS three-finger drag: three fingers down press the left button and their motion
+        // drags; libinput then sends no three-finger swipes, and the workspace and column
+        // gestures are on four fingers (on_gesture_swipe_begin).
+        let _ = device.config_3fg_drag_set_enabled(input::ThreeFingerDragState::EnabledThreeFinger);
 
         if let Some(drag) = c.drag {
             let _ = device.config_tap_set_drag_enabled(drag);
