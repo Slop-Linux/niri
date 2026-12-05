@@ -33,10 +33,11 @@ use crate::utils::{
     output_size, round_logical_in_physical, round_logical_in_physical_max1, ResizeEdge,
 };
 
-/// The overview's Spaces bar, as macOS Mission Control: a thumbnail of every workspace in a row
-/// along the top. Thumbnail zoom (it shrinks further when the row would not fit in 90% of the
-/// width), gap between thumbnails as a share of the view width, distance below the working area
-/// top as a share of the view height, and the frame drawn around the active workspace's one.
+/// The overview's Spaces bar, as macOS Mission Control: a thumbnail of every workspace in a
+/// column along the left edge. Thumbnail zoom (it shrinks further when the column would not fit
+/// in 90% of the height), gap between thumbnails as a share of the view height, distance from the
+/// working area's left edge as a share of the view width, and the frame drawn around the active
+/// workspace's one.
 const OVERVIEW_STRIP_ZOOM: f64 = 0.12;
 const OVERVIEW_STRIP_GAP: f64 = 0.015;
 const OVERVIEW_STRIP_MARGIN: f64 = 0.02;
@@ -1527,32 +1528,34 @@ impl<W: LayoutElement> Monitor<W> {
 
     pub fn overview_strip_zoom(&self) -> f64 {
         let n = self.workspaces.len() as f64;
-        let gap = self.view_size.w * OVERVIEW_STRIP_GAP;
-        let fit = (self.view_size.w * 0.9 - (n - 1.) * gap) / (n * self.view_size.w);
+        let gap = self.view_size.h * OVERVIEW_STRIP_GAP;
+        let fit = (self.view_size.h * 0.9 - (n - 1.) * gap) / (n * self.view_size.h);
         OVERVIEW_STRIP_ZOOM.min(fit)
     }
 
-    /// Thumbnails of the Spaces bar, while the overview is open or animating. The row slides
-    /// down from above the output as the overview opens.
+    /// Thumbnails of the Spaces bar, while the overview is open or animating. The column runs
+    /// top to bottom along the left edge, as the workspaces do, and slides in from the left as
+    /// the overview opens.
     pub fn overview_strip_with_geo(
         &self,
     ) -> impl Iterator<Item = (&Workspace<W>, Rectangle<f64, Logical>)> {
         let progress = self.overview_progress.as_ref().map(|p| p.clamped_value().clamp(0., 1.));
         let scale = self.scale.fractional_scale();
         let size = self.workspace_size(self.overview_strip_zoom());
-        let gap = round_logical_in_physical(scale, self.view_size.w * OVERVIEW_STRIP_GAP);
+        let gap = round_logical_in_physical(scale, self.view_size.h * OVERVIEW_STRIP_GAP);
 
         let n = self.workspaces.len() as f64;
-        let x = (self.view_size.w - (n * size.w + (n - 1.) * gap)) / 2.;
-        let y_open = self.working_area.loc.y + self.view_size.h * OVERVIEW_STRIP_MARGIN;
-        let y = progress.map_or(0., |p| -size.h + (y_open + size.h) * p);
+        let area = self.working_area;
+        let y = area.loc.y + (area.size.h - (n * size.h + (n - 1.) * gap)) / 2.;
+        let x_open = area.loc.x + self.view_size.w * OVERVIEW_STRIP_MARGIN;
+        let x = progress.map_or(0., |p| -size.w + (x_open + size.w) * p);
 
         let count = if progress.is_some() { self.workspaces.len() } else { 0 };
         self.workspaces[..count]
             .iter()
             .enumerate()
             .map(move |(idx, ws)| {
-                let loc = Point::from((x + idx as f64 * (size.w + gap), y));
+                let loc = Point::from((x, y + idx as f64 * (size.h + gap)));
                 let loc = loc.to_physical_precise_round(scale).to_logical(scale);
                 (ws, Rectangle::new(loc, size))
             })
