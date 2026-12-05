@@ -86,14 +86,12 @@ impl SpatialMovementGrab {
 
                 // Check if the gesture moved far enough to decide. Threshold copied from GTK 4.
                 if c.x * c.x + c.y * c.y >= 8. * 8. {
-                    // Workspaces run left to right, so sideways movement switches them and
-                    // vertical movement scrolls the columns.
-                    if c.y.abs() > c.x.abs() {
+                    if c.x.abs() > c.y.abs() {
                         self.gesture = GestureState::ViewOffset;
                         if let Some((ws_idx, ws)) = layout.find_workspace_by_id(self.workspace_id) {
                             if ws.current_output() == Some(&self.output) {
                                 layout.view_offset_gesture_begin(&self.output, Some(ws_idx), false);
-                                layout.view_offset_gesture_update(-c.y, timestamp, false)
+                                layout.view_offset_gesture_update(-c.x, timestamp, false)
                             } else {
                                 None
                             }
@@ -103,18 +101,17 @@ impl SpatialMovementGrab {
                     } else {
                         self.gesture = GestureState::WorkspaceSwitch;
                         layout.workspace_switch_gesture_begin(&self.output, false);
-                        layout.workspace_switch_gesture_update(-c.x, timestamp, false)
+                        layout.workspace_switch_gesture_update(-c.y, timestamp, false)
                     }
                 } else {
                     Some(None)
                 }
             }
             GestureState::ViewOffset => {
-                layout.view_offset_gesture_update(-delta.y, timestamp, false)
+                layout.view_offset_gesture_update(-delta.x, timestamp, false)
             }
             GestureState::WorkspaceSwitch => {
-                layout.workspace_switch_gesture_update(-delta.x, timestamp, false)
-
+                layout.workspace_switch_gesture_update(-delta.y, timestamp, false)
             }
         };
 
