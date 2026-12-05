@@ -47,7 +47,7 @@ use self::spatial_movement_grab::SpatialMovementGrab;
 #[cfg(feature = "dbus")]
 use crate::dbus::freedesktop_a11y::KbMonBlock;
 use crate::layout::scrolling::ScrollDirection;
-use crate::layout::{ActivateWindow, LayoutElement as _};
+use crate::layout::{ActivateWindow, LayoutElement as _, OVERVIEW_GESTURE_MOVEMENT};
 use crate::niri::{CastTarget, PointerVisibility, State};
 use crate::ui::mru::{WindowMru, WindowMruUi};
 use crate::ui::screenshot_ui::ScreenshotUi;
@@ -4039,6 +4039,14 @@ impl State {
     }
 
     fn on_gesture_pinch_begin<I: InputBackend>(&mut self, event: I::GesturePinchBeginEvent) {
+        // A four-finger pinch opens (in) and closes (out) the overview, following the fingers.
+        if event.fingers() == 4 && !self.niri.window_mru_ui.is_open() {
+            self.niri.gesture_pinch_4f_scale = Some(1.);
+            self.niri.layout.overview_gesture_begin();
+            self.niri.queue_redraw_all();
+            return;
+        }
+
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.niri.seat.get_pointer().unwrap();
 
@@ -4057,6 +4065,20 @@ impl State {
     }
 
     fn on_gesture_pinch_update<I: InputBackend>(&mut self, event: I::GesturePinchUpdateEvent) {
+        if let Some(prev) = &mut self.niri.gesture_pinch_4f_scale {
+            // libinput's scale is relative to the start of the pinch; a change of 0.4 is the
+            // whole way between closed and open.
+            let scale = event.scale();
+            let delta = (*prev - scale) / 0.4 * OVERVIEW_GESTURE_MOVEMENT;
+            *prev = scale;
+
+            let timestamp = Duration::from_micros(event.time());
+            if self.niri.layout.overview_gesture_update(delta, timestamp) == Some(true) {
+                self.niri.queue_redraw_all();
+            }
+            return;
+        }
+
         let pointer = self.niri.seat.get_pointer().unwrap();
 
         if self.update_pointer_contents() {
@@ -4075,6 +4097,13 @@ impl State {
     }
 
     fn on_gesture_pinch_end<I: InputBackend>(&mut self, event: I::GesturePinchEndEvent) {
+        if self.niri.gesture_pinch_4f_scale.take().is_some() {
+            if self.niri.layout.overview_gesture_end() {
+                self.niri.queue_redraw_all();
+            }
+            return;
+        }
+
         let serial = SERIAL_COUNTER.next_serial();
         let pointer = self.niri.seat.get_pointer().unwrap();
 

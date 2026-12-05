@@ -100,7 +100,7 @@ const INTERACTIVE_MOVE_START_THRESHOLD: f64 = 256. * 256.;
 const INTERACTIVE_MOVE_ALPHA: f64 = 0.75;
 
 /// Amount of touchpad movement to toggle the overview.
-const OVERVIEW_GESTURE_MOVEMENT: f64 = 300.;
+pub const OVERVIEW_GESTURE_MOVEMENT: f64 = 300.;
 
 const OVERVIEW_GESTURE_RUBBER_BAND: RubberBand = RubberBand {
     stiffness: 0.5,
