@@ -16,6 +16,7 @@
           lib,
           cairo,
           dbus,
+          glslang,
           libGL,
           libdisplay-info_0_3,
           libinput,
@@ -46,6 +47,7 @@
               ./niri-ipc
               ./niri-visual-tests
               ./resources
+              ./build.rs
               ./src
               ./Cargo.toml
               ./Cargo.lock
@@ -69,6 +71,7 @@
           nativeBuildInputs = [
             rustPlatform.bindgenHook
             pkg-config
+            glslang
             installShellFiles
           ];
 
@@ -190,6 +193,7 @@
             nativeBuildInputs = [
               pkgs.rustPlatform.bindgenHook
               pkgs.pkg-config
+              pkgs.glslang
               pkgs.wrapGAppsHook4 # For `niri-visual-tests`
             ];
 

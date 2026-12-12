@@ -40,7 +40,7 @@ use smithay::backend::drm::DrmDeviceFd;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::{Element, RenderElement};
-use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::vulkan::VulkanRenderer;
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::ExportMem;
 use smithay::output::{Output, OutputModeSource};
@@ -1062,9 +1062,9 @@ impl Cast {
     #[allow(clippy::too_many_arguments)]
     pub fn dequeue_buffer_and_render(
         &mut self,
-        renderer: &mut GlesRenderer,
-        mut elements: &[CastRenderElement<GlesRenderer>],
-        cursor_data: &CursorData<CastRenderElement<GlesRenderer>>,
+        renderer: &mut VulkanRenderer,
+        mut elements: &[CastRenderElement<VulkanRenderer>],
+        cursor_data: &CursorData<CastRenderElement<VulkanRenderer>>,
         size: Size<i32, Physical>,
         scale: Scale<f64>,
     ) -> bool {
@@ -1174,7 +1174,7 @@ impl Cast {
         }
     }
 
-    pub fn dequeue_buffer_and_clear(&mut self, renderer: &mut GlesRenderer) -> bool {
+    pub fn dequeue_buffer_and_clear(&mut self, renderer: &mut VulkanRenderer) -> bool {
         let mut inner = self.inner.borrow_mut();
 
         // Clear out the damage tracker if we're in Ready state.
@@ -1498,9 +1498,9 @@ unsafe fn add_invisible_cursor(spa_buffer: *mut spa_buffer) {
 }
 
 unsafe fn add_cursor_metadata(
-    renderer: &mut GlesRenderer,
+    renderer: &mut VulkanRenderer,
     spa_buffer: *mut spa_buffer,
-    cursor_data: &CursorData<impl RenderElement<GlesRenderer>>,
+    cursor_data: &CursorData<impl RenderElement<VulkanRenderer>>,
     redraw: bool,
 ) {
     unsafe {

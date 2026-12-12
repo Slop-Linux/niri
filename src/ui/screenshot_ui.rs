@@ -15,7 +15,7 @@ use smithay::backend::allocator::Fourcc;
 use smithay::backend::input::TouchSlot;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::renderer::vulkan::{VulkanRenderer, VulkanTexture};
 use smithay::backend::renderer::{ExportMem, Texture as _};
 use smithay::input::keyboard::{Keysym, ModifiersState};
 use smithay::output::{Output, WeakOutput};
@@ -24,7 +24,6 @@ use smithay::utils::{Buffer, Physical, Point, Rectangle, Scale, Size, Transform}
 use crate::animation::{Animation, Clock};
 use crate::layout::floating::DIRECTIONAL_MOVE_PX;
 use crate::niri_render_elements;
-use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
 use crate::render_helpers::{render_to_texture, RenderTarget};
@@ -94,18 +93,18 @@ pub struct OutputData {
     screenshot: [OutputScreenshot; 3],
     buffers: [SolidColorBuffer; 8],
     locations: [Point<i32, Physical>; 8],
-    panel: Option<(TextureBuffer<GlesTexture>, TextureBuffer<GlesTexture>)>,
+    panel: Option<(TextureBuffer<VulkanTexture>, TextureBuffer<VulkanTexture>)>,
 }
 
 pub struct OutputScreenshot {
-    texture: GlesTexture,
-    buffer: PrimaryGpuTextureRenderElement,
-    pointer: Option<PrimaryGpuTextureRenderElement>,
+    texture: VulkanTexture,
+    buffer: TextureRenderElement<VulkanTexture>,
+    pointer: Option<TextureRenderElement<VulkanTexture>>,
 }
 
 niri_render_elements! {
     ScreenshotUiRenderElement => {
-        Screenshot = PrimaryGpuTextureRenderElement,
+        Screenshot = TextureRenderElement<VulkanTexture>,
         SolidColor = SolidColorRenderElement,
     }
 }
@@ -137,7 +136,7 @@ impl ScreenshotUi {
 
     pub fn open(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         // Output, screencast, screen capture.
         screenshots: HashMap<Output, [OutputScreenshot; 3]>,
         default_output: Output,
@@ -657,7 +656,7 @@ impl ScreenshotUi {
                 .to_f64()
                 .to_logical(scale);
 
-            let elem = PrimaryGpuTextureRenderElement(TextureRenderElement::from_texture_buffer(
+            let elem = (TextureRenderElement::from_texture_buffer(
                 buffer.clone(),
                 location,
                 alpha * progress,
@@ -696,7 +695,7 @@ impl ScreenshotUi {
 
     pub fn capture(
         &self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
     ) -> anyhow::Result<(Size<i32, Physical>, Vec<u8>)> {
         let _span = tracy_client::span!("ScreenshotUi::capture");
 
@@ -1023,12 +1022,12 @@ impl ScreenshotUi {
 
 impl OutputScreenshot {
     pub fn from_textures(
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         scale: Scale<f64>,
-        texture: GlesTexture,
-        pointer: Option<(GlesTexture, Rectangle<i32, Physical>)>,
+        texture: VulkanTexture,
+        pointer: Option<(VulkanTexture, Rectangle<i32, Physical>)>,
     ) -> Self {
-        let buffer = PrimaryGpuTextureRenderElement(TextureRenderElement::from_texture_buffer(
+        let buffer = (TextureRenderElement::from_texture_buffer(
             TextureBuffer::from_texture(
                 renderer,
                 texture.clone(),
@@ -1044,7 +1043,7 @@ impl OutputScreenshot {
         ));
 
         let pointer = pointer.map(|(texture, geo)| {
-            PrimaryGpuTextureRenderElement(TextureRenderElement::from_texture_buffer(
+            (TextureRenderElement::from_texture_buffer(
                 TextureBuffer::from_texture(
                     renderer,
                     texture,
@@ -1132,10 +1131,10 @@ fn is_within_capture_button(
 }
 
 fn render_panel(
-    renderer: &mut GlesRenderer,
+    renderer: &mut VulkanRenderer,
     scale: f64,
     text: &str,
-) -> anyhow::Result<TextureBuffer<GlesTexture>> {
+) -> anyhow::Result<TextureBuffer<VulkanTexture>> {
     let _span = tracy_client::span!("screenshot_ui::render_panel");
 
     let padding: i32 = to_physical_precise_round(scale, PADDING);

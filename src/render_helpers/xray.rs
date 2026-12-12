@@ -5,18 +5,17 @@ use std::rc::Rc;
 use glam::{Mat3, Vec2};
 use niri_config::CornerRadius;
 use smithay::backend::renderer::element::{Element, Id, RenderElement};
-use smithay::backend::renderer::gles::{
-    GlesError, GlesFrame, GlesRenderer, GlesTexProgram, Uniform,
+use smithay::backend::renderer::vulkan::{
+    VulkanError, VulkanFrame, VulkanRenderer, GlesTexProgram, Uniform,
 };
 use smithay::backend::renderer::utils::{CommitCounter, OpaqueRegions};
 use smithay::backend::renderer::Color32F;
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
-use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::render_helpers::background_effect::RenderParams;
 use crate::render_helpers::effect_buffer::EffectBuffer;
-use crate::render_helpers::renderer::AsGlesFrame as _;
+use crate::render_helpers::renderer::AsVulkanFrame as _;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
 use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::utils::region::TransformedRegion;
@@ -96,7 +95,7 @@ impl Xray {
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
-        ctx: RenderCtx<GlesRenderer>,
+        ctx: RenderCtx<VulkanRenderer>,
         params: RenderParams,
         xray_pos: XrayPos,
         blur: bool,
@@ -296,16 +295,16 @@ impl Element for XrayElement {
     }
 }
 
-impl RenderElement<GlesRenderer> for XrayElement {
+impl RenderElement<VulkanRenderer> for XrayElement {
     fn draw(
         &self,
-        frame: &mut GlesFrame<'_, '_>,
+        frame: &mut VulkanFrame<'_, '_>,
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
         _cache: Option<&UserDataMap>,
-    ) -> Result<(), GlesError> {
+    ) -> Result<(), VulkanError> {
         let mut buffer = self.buffer.borrow_mut();
         let texture = match buffer.render(frame, self.blur) {
             Ok(x) => x,
@@ -357,26 +356,3 @@ impl RenderElement<GlesRenderer> for XrayElement {
     }
 }
 
-impl<'render> RenderElement<TtyRenderer<'render>> for XrayElement {
-    fn draw(
-        &self,
-        frame: &mut TtyFrame<'_, '_, '_>,
-        src: Rectangle<f64, Buffer>,
-        dst: Rectangle<i32, Physical>,
-        damage: &[Rectangle<i32, Physical>],
-        opaque_regions: &[Rectangle<i32, Physical>],
-        cache: Option<&UserDataMap>,
-    ) -> Result<(), TtyRendererError<'render>> {
-        let gles_frame = frame.as_gles_frame();
-        RenderElement::<GlesRenderer>::draw(
-            &self,
-            gles_frame,
-            src,
-            dst,
-            damage,
-            opaque_regions,
-            cache,
-        )?;
-        Ok(())
-    }
-}

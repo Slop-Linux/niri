@@ -26,13 +26,10 @@ use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
 use smithay::backend::drm::{
     DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType, VrrSupport,
 };
-use smithay::backend::egl::context::ContextPriority;
-use smithay::backend::egl::{EGLDevice, EGLDisplay};
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
-use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::multigpu::gbm::GbmGlesBackend;
-use smithay::backend::renderer::multigpu::{GpuManager, MultiFrame, MultiRenderer};
-use smithay::backend::renderer::{DebugFlags, ImportDma, ImportEgl, RendererSuper};
+use smithay::backend::renderer::vulkan::{VulkanFrame, VulkanRenderer};
+use smithay::backend::renderer::{Bind, DebugFlags, ImportDma};
+use smithay::backend::vulkan::{version::Version, Instance, PhysicalDevice};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{self, UdevBackend, UdevEvent};
@@ -66,8 +63,7 @@ use crate::backend::OutputId;
 use crate::frame_clock::FrameClock;
 use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::debug::draw_damage;
-use crate::render_helpers::renderer::AsGlesRenderer;
-use crate::render_helpers::{resources, shaders, RenderCtx, RenderTarget};
+use crate::render_helpers::{shaders, RenderCtx, RenderTarget};
 use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
 
 // specific 10-bit formats for multigpu setup,
@@ -86,7 +82,8 @@ pub struct Tty {
     session: LibSeatSession,
     udev_dispatcher: Dispatcher<'static, UdevBackend, State>,
     libinput: Libinput,
-    gpu_manager: GpuManager<GbmGlesBackend<GlesRenderer, DrmDeviceFd>>,
+    // The renderer on the primary render node.
+    renderer: Option<VulkanRenderer>,
     // DRM node corresponding to the primary GPU. May or may not be the same as
     // primary_render_node.
     primary_node: DrmNode,
@@ -110,23 +107,8 @@ pub struct Tty {
     ipc_outputs: Arc<Mutex<IpcOutputMap>>,
 }
 
-pub type TtyRenderer<'render> = MultiRenderer<
-    'render,
-    'render,
-    GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
-    GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
->;
-
-pub type TtyFrame<'render, 'frame, 'buffer> = MultiFrame<
-    'render,
-    'render,
-    'frame,
-    'buffer,
-    GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
-    GbmGlesBackend<GlesRenderer, DrmDeviceFd>,
->;
-
-pub type TtyRendererError<'render> = <TtyRenderer<'render> as RendererSuper>::Error;
+pub type TtyRenderer<'render> = VulkanRenderer;
+pub type TtyFrame<'render, 'frame, 'buffer> = VulkanFrame<'frame, 'buffer>;
 
 type GbmDrmCompositor = DrmCompositor<
     GbmAllocator<DrmDeviceFd>,
@@ -474,9 +456,6 @@ impl Tty {
             })
             .unwrap();
 
-        let api = GbmGlesBackend::with_context_priority(ContextPriority::High);
-        let gpu_manager = GpuManager::new(api).context("error creating the GPU manager")?;
-
         let (primary_node, primary_render_node) = primary_node_from_config(&config.borrow())
             .ok_or(())
             .or_else(|()| {
@@ -511,7 +490,7 @@ impl Tty {
             session,
             udev_dispatcher,
             libinput,
-            gpu_manager,
+            renderer: None,
             primary_node,
             primary_render_node,
             ignored_nodes: HashSet::new(),
@@ -526,13 +505,6 @@ impl Tty {
     }
 
     pub fn init(&mut self, niri: &mut Niri) {
-        niri.event_loop
-            .insert_source(Timer::from_duration(RENDERER_LOST_POLL), |_, _, state| {
-                state.backend.tty().poll_renderer_lost(&mut state.niri);
-                TimeoutAction::ToDuration(RENDERER_LOST_POLL)
-            })
-            .unwrap();
-
         // If the session is inactive, skip initialization because we won't be able to do much with
         // the devices anyway. We'll get ActivateSession and add the devices there instead.
         //
@@ -803,41 +775,13 @@ impl Tty {
             GbmDevice::new(device_fd)
         }?;
 
-        let mut try_initialize_gpu = || {
-            let display = unsafe { EGLDisplay::new(gbm.clone())? };
-            let egl_device = EGLDevice::device_for_display(&display)?;
-
-            // Software EGL devices (e.g., llvmpipe/softpipe) are rejected for now. They have some
-            // problems (segfault on importing dmabufs from other renderers) and need to be
-            // excluded from some places like DRM leasing.
-            ensure!(
-                !egl_device.is_software(),
-                "software EGL renderers are skipped"
-            );
-
-            let render_node = egl_device
-                .try_get_render_node()
-                .ok()
-                .flatten()
-                .unwrap_or(node);
-            self.gpu_manager
-                .as_mut()
-                .add_node(render_node, gbm.clone())
-                .context("error adding render node to GPU manager")?;
-
-            Ok(render_node)
+        // Display-only devices (no render node) render on the primary GPU.
+        let render_node = if node == self.primary_node {
+            Some(self.primary_render_node)
+        } else {
+            node.node_with_type(NodeType::Render).and_then(Result::ok)
         };
-
-        let render_node = match try_initialize_gpu() {
-            Ok(render_node) => {
-                debug!("got render node: {render_node}");
-                Some(render_node)
-            }
-            Err(err) => {
-                debug!("failed to initialize renderer, falling back to primary gpu: {err:?}");
-                None
-            }
-        };
+        debug!("render node: {render_node:?}");
 
         if render_node == Some(self.primary_render_node) && self.dmabuf_global.is_none() {
             let render_node = self.primary_render_node;
@@ -931,37 +875,32 @@ impl Tty {
     /// Sets up niri's state in the primary renderer (wl_drm, resources, shaders) and returns its
     /// dmabuf formats.
     fn init_primary_renderer(&mut self, niri: &mut Niri) -> anyhow::Result<FormatSet> {
-        let mut renderer = self
-            .gpu_manager
-            .single_renderer(&self.primary_render_node)
-            .context("error creating renderer")?;
+        let instance = Instance::new(Version::VERSION_1_4, None).context("error creating the Vulkan instance")?;
+        let phd = PhysicalDevice::enumerate(&instance)
+            .context("error enumerating Vulkan devices")?
+            .find(|phd| phd.render_node().ok().flatten() == Some(self.primary_render_node))
+            .context("no Vulkan device for the primary render node")?;
+        let mut renderer = VulkanRenderer::new(&phd).context("error creating the renderer")?;
 
-        if let Err(err) = renderer.bind_wl_display(&niri.display_handle) {
-            // wl_drm is on its way out so this is expected on most modern distros.
-            trace!("error binding legacy EGL to wl_display: {err}");
-        } else {
-            debug!("bound legacy EGL to wl_display");
-        }
-
-        let gles_renderer = renderer.as_gles_renderer();
-        resources::init(gles_renderer);
-        shaders::init(gles_renderer);
+        shaders::init(&mut renderer);
 
         let config = self.config.borrow();
         if let Some(src) = config.animations.window_resize.custom_shader.as_deref() {
-            shaders::set_custom_resize_program(gles_renderer, Some(src));
+            shaders::set_custom_resize_program(&mut renderer, Some(src));
         }
         if let Some(src) = config.animations.window_close.custom_shader.as_deref() {
-            shaders::set_custom_close_program(gles_renderer, Some(src));
+            shaders::set_custom_close_program(&mut renderer, Some(src));
         }
         if let Some(src) = config.animations.window_open.custom_shader.as_deref() {
-            shaders::set_custom_open_program(gles_renderer, Some(src));
+            shaders::set_custom_open_program(&mut renderer, Some(src));
         }
         drop(config);
 
+        let formats = renderer.dmabuf_formats();
+        self.renderer = Some(renderer);
         niri.update_shaders();
 
-        Ok(renderer.dmabuf_formats())
+        Ok(formats)
     }
 
     /// Queues the recreation of the primary renderer after its GL context was lost, with a backoff
@@ -996,105 +935,14 @@ impl Tty {
             .unwrap();
     }
 
-    /// Checks the primary renderer for a context loss while nothing is rendered, so a static
-    /// screen recovers as well.
-    fn poll_renderer_lost(&mut self, niri: &mut Niri) {
-        if self.renderer_lost || !self.session.is_active() {
-            return;
-        }
-        let Ok(mut renderer) = self.gpu_manager.single_renderer(&self.primary_render_node) else {
-            return;
-        };
-        if renderer.as_gles_renderer().poll_context_lost().is_err() {
-            drop(renderer);
-            warn!("the primary renderer was lost while nothing was rendered");
-            self.schedule_renderer_recovery(niri);
-        }
-    }
-
-    /// Recreates the primary renderer after its GL context was lost to a GPU reset.
-    ///
-    /// Zink reports the VK_ERROR_DEVICE_LOST of its Vulkan device as a context reset, and the
-    /// device stays lost for the whole zink screen. EGL on GBM renders through the DRI screen of
-    /// the GBM device, so the GBM devices of the primary render node are recreated: a new GBM
-    /// device gives a new zink screen and Vulkan device, then a new EGLDisplay, context and
-    /// renderer. Outputs, DRM surfaces, the dmabuf global and all client state stay. The new
-    /// renderer has a new ContextId, so client buffers are imported again on the next frame and
-    /// niri's own textures are rebuilt.
-    ///
-    /// The new GBM device is on a new open file of the KMS node: GEM handles are per open file,
-    /// and the lost zink screen (still alive while its buffers are on screen) closes its handles
-    /// on the master fd when it releases them. On the master fd, a buffer imported by both
-    /// screens (a client dmabuf on a plane before and after the reset) would get one handle,
-    /// closed under the new screen. The DrmCompositors add the framebuffers of the new buffers on
-    /// the new file and commit them through the master fd.
+    /// Recreates the primary renderer after its Vulkan device was lost. Outputs, DRM surfaces,
+    /// the dmabuf global and all client state stay. The new renderer has a new ContextId, so
+    /// client buffers are imported again on the next frame and niri's own textures are rebuilt.
     fn recover_lost_renderer(&mut self, niri: &mut Niri) {
         let _span = tracy_client::span!("Tty::recover_lost_renderer");
 
         self.renderer_lost = false;
-        let render_node = self.primary_render_node;
-
-        if let Ok(mut renderer) = self.gpu_manager.single_renderer(&render_node) {
-            renderer.unbind_wl_display();
-        }
-        self.gpu_manager.as_mut().remove_node(&render_node);
-        // Re-enumerate so that the lost renderer and its EGLDisplay are dropped.
-        let _ = self.gpu_manager.devices();
-
-        let gbm_flags = GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT;
-        let mut primary_gbm = None;
-        let mut failed = false;
-        for (node, device) in self.devices.iter_mut() {
-            if device.render_node != Some(render_node) {
-                continue;
-            }
-
-            let gbm = match open_render_gbm(*node) {
-                Ok(gbm) => gbm,
-                Err(err) => {
-                    warn!("error recreating the GBM device: {err:?}");
-                    failed = true;
-                    break;
-                }
-            };
-            device.render_gbm = gbm.clone();
-            device.allocator = GbmAllocator::new(gbm.clone(), gbm_flags);
-            let exporter = framebuffer_exporter(device);
-            for surface in device.surfaces.values_mut() {
-                surface
-                    .compositor
-                    .set_allocator(device.allocator.clone(), exporter.clone());
-            }
-            primary_gbm.get_or_insert(gbm);
-        }
-        if failed {
-            self.schedule_renderer_recovery(niri);
-            return;
-        }
-        let Some(primary_gbm) = primary_gbm else {
-            warn!("no device of the primary render node is left");
-            return;
-        };
-
-        // Display-only devices allocate on the primary device.
-        for device in self.devices.values_mut() {
-            if device.render_node.is_some() {
-                continue;
-            }
-            device.allocator = GbmAllocator::new(primary_gbm.clone(), gbm_flags);
-            let exporter = framebuffer_exporter(device);
-            for surface in device.surfaces.values_mut() {
-                surface
-                    .compositor
-                    .set_allocator(device.allocator.clone(), exporter.clone());
-            }
-        }
-
-        if let Err(err) = self.gpu_manager.as_mut().add_node(render_node, primary_gbm) {
-            warn!("error adding the recreated render node to the GPU manager: {err:?}");
-            self.schedule_renderer_recovery(niri);
-            return;
-        }
+        self.renderer = None;
         if let Err(err) = self.init_primary_renderer(niri) {
             warn!("error recreating the primary renderer: {err:?}");
             self.schedule_renderer_recovery(niri);
@@ -1342,12 +1190,7 @@ impl Tty {
             if was_last && render_node == self.primary_render_node {
                 debug!("destroying the primary renderer");
 
-                match self.gpu_manager.single_renderer(&self.primary_render_node) {
-                    Ok(mut renderer) => renderer.unbind_wl_display(),
-                    Err(err) => {
-                        warn!("error creating renderer during device removal: {err}");
-                    }
-                }
+                self.renderer = None;
 
                 // Disable and destroy the dmabuf global.
                 if let Some(global) = self.dmabuf_global.take() {
@@ -1377,11 +1220,6 @@ impl Tty {
                 }
             }
 
-            if was_last {
-                self.gpu_manager.as_mut().remove_node(&render_node);
-                // Trigger re-enumeration in order to remove the device from gpu_manager.
-                let _ = self.gpu_manager.devices();
-            }
         }
 
         niri.event_loop.remove(device.token);
@@ -1563,10 +1401,8 @@ impl Tty {
             output.user_data().insert_if_missing(|| PanelOrientation(x));
         }
 
-        let render_node = device.render_node.unwrap_or(self.primary_render_node);
-        let renderer = self.gpu_manager.single_renderer(&render_node)?;
-        let egl_context = renderer.as_ref().egl_context();
-        let render_formats = egl_context.dmabuf_render_formats();
+        let renderer = self.renderer.as_ref().context("no renderer")?;
+        let render_formats = Bind::<Dmabuf>::supported_formats(renderer).unwrap_or_default();
 
         // Filter out the CCS modifiers as they have increased bandwidth, causing some monitor
         // configurations to stop working.
@@ -1657,7 +1493,7 @@ impl Tty {
         }
 
         let mut dmabuf_feedback = None;
-        if let Ok(primary_renderer) = self.gpu_manager.single_renderer(&self.primary_render_node) {
+        if let Some(primary_renderer) = self.renderer.as_ref() {
             let primary_formats = primary_renderer.dmabuf_formats();
 
             match surface_dmabuf_feedback(
@@ -2003,13 +1839,9 @@ impl Tty {
 
     pub fn with_primary_renderer<T>(
         &mut self,
-        f: impl FnOnce(&mut GlesRenderer) -> T,
+        f: impl FnOnce(&mut VulkanRenderer) -> T,
     ) -> Option<T> {
-        let mut renderer = self
-            .gpu_manager
-            .single_renderer(&self.primary_render_node)
-            .ok()?;
-        Some(f(renderer.as_gles_renderer()))
+        self.renderer.as_mut().map(f)
     }
 
     pub fn render(
@@ -2046,21 +1878,13 @@ impl Tty {
             return rv;
         }
 
-        let mut renderer = match self.gpu_manager.renderer(
-            &self.primary_render_node,
-            &device.render_node.unwrap_or(self.primary_render_node),
-            surface.compositor.format(),
-        ) {
-            Ok(renderer) => renderer,
-            Err(err) => {
-                warn!("error creating renderer for primary GPU: {err:?}");
-                return rv;
-            }
+        let Some(renderer) = self.renderer.as_mut() else {
+            return rv;
         };
 
         // Render the elements.
         let ctx = RenderCtx {
-            renderer: &mut renderer,
+            renderer: &mut *renderer,
             target: RenderTarget::Output,
             xray: None,
         };
@@ -2107,7 +1931,7 @@ impl Tty {
         let mut context_lost = false;
         // Hand them over to the DRM.
         let drm_compositor = &mut surface.compositor;
-        match drm_compositor.render_frame::<_, _>(&mut renderer, &elements, [0.; 4], flags) {
+        match drm_compositor.render_frame::<_, _>(renderer, &elements, [0.; 4], flags) {
             Ok(res) => {
                 let needs_sync = res.needs_sync()
                     || self
@@ -2179,7 +2003,7 @@ impl Tty {
                 warn!("error rendering frame: {err}");
 
                 // A GPU reset lost the GL context: recreate the renderer outside of the redraw.
-                context_lost = renderer.as_gles_renderer().is_context_lost();
+                context_lost = renderer.is_device_lost();
             }
         }
 
@@ -2224,12 +2048,8 @@ impl Tty {
     }
 
     pub fn import_dmabuf(&mut self, dmabuf: &Dmabuf) -> bool {
-        let mut renderer = match self.gpu_manager.single_renderer(&self.primary_render_node) {
-            Ok(renderer) => renderer,
-            Err(err) => {
-                debug!("error creating renderer for primary GPU: {err:?}");
-                return false;
-            }
+        let Some(renderer) = self.renderer.as_mut() else {
+            return false;
         };
 
         match renderer.import_dmabuf(dmabuf, None) {
@@ -2241,16 +2061,6 @@ impl Tty {
                 debug!("error importing dmabuf: {err:?}");
                 false
             }
-        }
-    }
-
-    pub fn early_import(&mut self, surface: &WlSurface) {
-        if let Err(err) = self.gpu_manager.early_import(
-            // We always render on the primary GPU.
-            self.primary_render_node,
-            surface,
-        ) {
-            warn!("error doing early import: {err:?}");
         }
     }
 
@@ -2943,7 +2753,6 @@ const RENDERER_RECOVERY_DELAYS: [Duration; 5] = [
 ];
 
 /// Interval of the renderer context-loss check while nothing is rendered.
-const RENDERER_LOST_POLL: Duration = Duration::from_secs(2);
 
 /// A GBM device on a new open file of the KMS `node`, with its own GEM handle namespace.
 fn open_render_gbm(node: DrmNode) -> anyhow::Result<GbmDevice<DrmDeviceFd>> {

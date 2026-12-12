@@ -9,7 +9,7 @@ use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::allocator::gbm::GbmDevice;
 use smithay::backend::drm::DrmDeviceFd;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
-use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::vulkan::VulkanRenderer;
 use smithay::desktop::Window;
 use smithay::output::Output;
 use smithay::reexports::gbm::Modifier;
@@ -534,7 +534,7 @@ impl Niri {
 
     pub fn render_for_screen_cast(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         output: &Output,
         target_presentation_time: Duration,
     ) {
@@ -622,7 +622,7 @@ impl Niri {
 
     pub fn render_windows_for_screen_cast(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         output: &Output,
         target_presentation_time: Duration,
     ) {

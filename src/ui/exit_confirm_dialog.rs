@@ -16,7 +16,6 @@ use smithay::utils::{Point, Transform};
 use crate::animation::{Animation, Clock};
 use crate::niri_render_elements;
 use crate::render_helpers::memory::MemoryBuffer;
-use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
@@ -38,7 +37,7 @@ pub struct ExitConfirmDialog {
 
 niri_render_elements! {
     ExitConfirmDialogRenderElement => {
-        Texture = RescaleRenderElement<PrimaryGpuTextureRenderElement>,
+        Texture = RescaleRenderElement<TextureRenderElement<VulkanTexture>>,
         SolidColor = SolidColorRenderElement,
     }
 }
@@ -177,7 +176,7 @@ impl ExitConfirmDialog {
         let buffer = buffer.as_ref().unwrap_or(&fallback);
 
         let size = buffer.logical_size();
-        let Ok(buffer) = TextureBuffer::from_memory_buffer(renderer.as_gles_renderer(), buffer)
+        let Ok(buffer) = TextureBuffer::from_memory_buffer(renderer.as_vulkan_renderer(), buffer)
         else {
             return;
         };
@@ -195,7 +194,7 @@ impl ExitConfirmDialog {
             None,
             Kind::Unspecified,
         );
-        let elem = PrimaryGpuTextureRenderElement(elem);
+        let elem = (elem);
         let elem = RescaleRenderElement::from_element(
             elem,
             (location + size.downscale(2.)).to_physical_precise_round(scale),

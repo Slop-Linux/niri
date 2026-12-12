@@ -1,26 +1,19 @@
-use std::cell::RefCell;
+use std::cell::Cell;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 
-use glam::Mat3;
-use smithay::backend::renderer::gles::{
-    GlesError, GlesFrame, GlesRenderer, GlesTexProgram, Uniform, UniformName, UniformType,
-    UniformValue,
-};
+use anyhow::{ensure, Context as _};
+use smithay::backend::renderer::vulkan::{VulkanPipeline, VulkanRenderer};
 
-use super::renderer::NiriRenderer;
-use super::shader_element::ShaderProgram;
-use crate::render_helpers::blur::BlurProgram;
+use super::vk;
 
+/// niri's pipelines on a renderer: the built-in uber shader and the custom animation shaders.
+#[derive(Debug)]
 pub struct Shaders {
-    pub border: Option<ShaderProgram>,
-    pub shadow: Option<ShaderProgram>,
-    pub clipped_surface: Option<GlesTexProgram>,
-    pub postprocess_and_clip: Option<GlesTexProgram>,
-    pub resize: Option<ShaderProgram>,
-    pub gradient_fade: Option<GlesTexProgram>,
-    pub blur: Option<BlurProgram>,
-    pub custom_resize: RefCell<Option<ShaderProgram>>,
-    pub custom_close: RefCell<Option<ShaderProgram>>,
-    pub custom_open: RefCell<Option<ShaderProgram>>,
+    pub quad: VulkanPipeline,
+    pub custom_resize: Cell<Option<VulkanPipeline>>,
+    pub custom_close: Cell<Option<VulkanPipeline>>,
+    pub custom_open: Cell<Option<VulkanPipeline>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -33,332 +26,149 @@ pub enum ProgramType {
 }
 
 impl Shaders {
-    fn compile(renderer: &mut GlesRenderer) -> Self {
-        let _span = tracy_client::span!("Shaders::compile");
-
-        let border = ShaderProgram::compile(
-            renderer,
-            concat!(
-                include_str!("border.frag"),
-                include_str!("rounding_alpha.frag")
-            ),
-            &[
-                UniformName::new("colorspace", UniformType::_1f),
-                UniformName::new("hue_interpolation", UniformType::_1f),
-                UniformName::new("color_from", UniformType::_4f),
-                UniformName::new("color_to", UniformType::_4f),
-                UniformName::new("grad_offset", UniformType::_2f),
-                UniformName::new("grad_width", UniformType::_1f),
-                UniformName::new("grad_vec", UniformType::_2f),
-                UniformName::new("input_to_geo", UniformType::Matrix3x3),
-                UniformName::new("geo_size", UniformType::_2f),
-                UniformName::new("outer_radius", UniformType::_4f),
-                UniformName::new("border_width", UniformType::_1f),
-            ],
-            &[],
-        )
-        .map_err(|err| {
-            warn!("error compiling border shader: {err:?}");
-        })
-        .ok();
-
-        let shadow = ShaderProgram::compile(
-            renderer,
-            concat!(
-                include_str!("shadow.frag"),
-                include_str!("rounding_alpha.frag")
-            ),
-            &[
-                UniformName::new("shadow_color", UniformType::_4f),
-                UniformName::new("sigma", UniformType::_1f),
-                UniformName::new("input_to_geo", UniformType::Matrix3x3),
-                UniformName::new("geo_size", UniformType::_2f),
-                UniformName::new("corner_radius", UniformType::_4f),
-                UniformName::new("window_input_to_geo", UniformType::Matrix3x3),
-                UniformName::new("window_geo_size", UniformType::_2f),
-                UniformName::new("window_corner_radius", UniformType::_4f),
-            ],
-            &[],
-        )
-        .map_err(|err| {
-            warn!("error compiling shadow shader: {err:?}");
-        })
-        .ok();
-
-        let clipped_surface = renderer
-            .compile_custom_texture_shader(
-                concat!(
-                    include_str!("clipped_surface.frag"),
-                    include_str!("rounding_alpha.frag"),
-                    "\nvec4 postprocess(vec4 color) { return color; }",
-                ),
-                &[
-                    UniformName::new("niri_scale", UniformType::_1f),
-                    UniformName::new("geo_size", UniformType::_2f),
-                    UniformName::new("corner_radius", UniformType::_4f),
-                    UniformName::new("input_to_geo", UniformType::Matrix3x3),
-                ],
-            )
-            .map_err(|err| {
-                warn!("error compiling clipped surface shader: {err:?}");
-            })
-            .ok();
-
-        let postprocess_and_clip = renderer
-            .compile_custom_texture_shader(
-                concat!(
-                    include_str!("clipped_surface.frag"),
-                    include_str!("rounding_alpha.frag"),
-                    include_str!("postprocess.frag"),
-                ),
-                &[
-                    UniformName::new("niri_scale", UniformType::_1f),
-                    UniformName::new("geo_size", UniformType::_2f),
-                    UniformName::new("corner_radius", UniformType::_4f),
-                    UniformName::new("input_to_geo", UniformType::Matrix3x3),
-                    UniformName::new("noise", UniformType::_1f),
-                    UniformName::new("saturation", UniformType::_1f),
-                    UniformName::new("bg_color", UniformType::_4f),
-                ],
-            )
-            .map_err(|err| {
-                warn!("error compiling postprocess_and_clip shader: {err:?}");
-            })
-            .ok();
-
-        let resize = compile_resize_program(renderer, include_str!("resize.frag"))
-            .map_err(|err| {
-                warn!("error compiling resize shader: {err:?}");
-            })
-            .ok();
-
-        let gradient_fade = renderer
-            .compile_custom_texture_shader(
-                include_str!("gradient_fade.frag"),
-                &[UniformName::new("cutoff", UniformType::_2f)],
-            )
-            .map_err(|err| {
-                warn!("error compiling gradient fade shader: {err:?}");
-            })
-            .ok();
-
-        let blur = BlurProgram::compile(renderer)
-            .map_err(|err| {
-                warn!("error compiling blur shaders: {err:?}");
-            })
-            .ok();
-
-        Self {
-            border,
-            shadow,
-            clipped_surface,
-            postprocess_and_clip,
-            resize,
-            gradient_fade,
-            blur,
-            custom_resize: RefCell::new(None),
-            custom_close: RefCell::new(None),
-            custom_open: RefCell::new(None),
-        }
-    }
-
-    pub fn get_from_frame<'a>(frame: &'a mut GlesFrame<'_, '_>) -> &'a Self {
-        let data = frame.egl_context().user_data();
-        data.get()
+    pub fn get(renderer: &VulkanRenderer) -> &Self {
+        renderer
+            .user_data()
+            .get()
             .expect("shaders::init() must be called when creating the renderer")
     }
 
-    pub fn get(renderer: &mut impl NiriRenderer) -> &Self {
-        let renderer = renderer.as_gles_renderer();
-        let data = renderer.egl_context().user_data();
-        data.get()
-            .expect("shaders::init() must be called when creating the renderer")
-    }
-
-    pub fn replace_custom_resize_program(
-        &self,
-        program: Option<ShaderProgram>,
-    ) -> Option<ShaderProgram> {
-        self.custom_resize.replace(program)
-    }
-
-    pub fn replace_custom_close_program(
-        &self,
-        program: Option<ShaderProgram>,
-    ) -> Option<ShaderProgram> {
-        self.custom_close.replace(program)
-    }
-
-    pub fn replace_custom_open_program(
-        &self,
-        program: Option<ShaderProgram>,
-    ) -> Option<ShaderProgram> {
-        self.custom_open.replace(program)
-    }
-
-    pub fn program(&self, program: ProgramType) -> Option<ShaderProgram> {
+    pub fn pipeline(&self, program: ProgramType) -> Option<VulkanPipeline> {
         match program {
-            ProgramType::Border => self.border.clone(),
-            ProgramType::Shadow => self.shadow.clone(),
-            ProgramType::Resize => self
-                .custom_resize
-                .borrow()
-                .clone()
-                .or_else(|| self.resize.clone()),
-            ProgramType::Close => self.custom_close.borrow().clone(),
-            ProgramType::Open => self.custom_open.borrow().clone(),
+            ProgramType::Border | ProgramType::Shadow => Some(self.quad),
+            ProgramType::Resize => Some(self.custom_resize.get().unwrap_or(self.quad)),
+            ProgramType::Close => self.custom_close.get(),
+            ProgramType::Open => self.custom_open.get(),
         }
+    }
+
+    pub fn has(&self, program: ProgramType) -> bool {
+        self.pipeline(program).is_some()
     }
 }
 
-pub fn init(renderer: &mut GlesRenderer) {
-    let shaders = Shaders::compile(renderer);
-    let data = renderer.egl_context().user_data();
-    if !data.insert_if_missing(|| shaders) {
+pub fn init(renderer: &mut VulkanRenderer) {
+    vk::init(renderer);
+    let quad = vk::pipelines(renderer).quad;
+    let shaders = Shaders {
+        quad,
+        custom_resize: Cell::new(None),
+        custom_close: Cell::new(None),
+        custom_open: Cell::new(None),
+    };
+    if !renderer.user_data().insert_if_missing(|| shaders) {
         error!("shaders were already compiled");
     }
 }
 
-fn compile_resize_program(
-    renderer: &mut GlesRenderer,
-    src: &str,
-) -> Result<ShaderProgram, GlesError> {
-    let mut program = include_str!("resize_prelude.frag").to_string();
-    program.push_str(src);
-    program.push_str(include_str!("resize_epilogue.frag"));
-    program.push_str(include_str!("rounding_alpha.frag"));
-
-    ShaderProgram::compile(
-        renderer,
-        &program,
-        &[
-            UniformName::new("niri_input_to_curr_geo", UniformType::Matrix3x3),
-            UniformName::new("niri_curr_geo_to_prev_geo", UniformType::Matrix3x3),
-            UniformName::new("niri_curr_geo_to_next_geo", UniformType::Matrix3x3),
-            UniformName::new("niri_curr_geo_size", UniformType::_2f),
-            UniformName::new("niri_geo_to_tex_prev", UniformType::Matrix3x3),
-            UniformName::new("niri_geo_to_tex_next", UniformType::Matrix3x3),
-            UniformName::new("niri_progress", UniformType::_1f),
-            UniformName::new("niri_clamped_progress", UniformType::_1f),
-            UniformName::new("niri_corner_radius", UniformType::_4f),
-            UniformName::new("niri_clip_to_geometry", UniformType::_1f),
-        ],
-        &["niri_tex_prev", "niri_tex_next"],
-    )
+/// Compiles a fragment shader to SPIR-V with glslangValidator.
+fn compile_fragment(src: &str) -> anyhow::Result<Vec<u32>> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").unwrap_or_else(|| "/tmp".into());
+    let out = std::path::Path::new(&dir).join(format!("niri-shader-{}.spv", std::process::id()));
+    let mut child = Command::new(env!("NIRI_GLSLANG"))
+        .args(["-V", "--stdin", "-S", "frag", "--target-env", "vulkan1.3", "-o"])
+        .arg(&out)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("error spawning glslangValidator")?;
+    child.stdin.take().unwrap().write_all(src.as_bytes())?;
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let bytes = std::fs::read(&out)?;
+    let _ = std::fs::remove_file(&out);
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect())
 }
 
-pub fn set_custom_resize_program(renderer: &mut GlesRenderer, src: Option<&str>) {
-    let program = if let Some(src) = src {
-        match compile_resize_program(renderer, src) {
-            Ok(program) => Some(program),
-            Err(err) => {
-                warn!("error compiling custom resize shader: {err:?}");
-                return;
-            }
-        }
-    } else {
-        None
-    };
+fn compile_custom(
+    renderer: &mut VulkanRenderer,
+    src: &str,
+    main: &str,
+) -> anyhow::Result<VulkanPipeline> {
+    let mut program = String::from(
+        "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\n",
+    );
+    program.push_str(include_str!("vk/common.glsl"));
+    program.push_str(include_str!("vk/custom_prelude.glsl"));
+    program.push_str(src);
+    program.push_str(&format!("\n#line 1 1\n#define NIRI_MAIN {main}\n"));
+    program.push_str(include_str!("vk/custom_epilogue.glsl"));
+    let fragment = compile_fragment(&program)?;
+    let vertex = include_bytes!(concat!(env!("OUT_DIR"), "/niri.vert.spv"))
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().unwrap()))
+        .collect::<Vec<_>>();
+    Ok(renderer.create_pipeline(&vertex, &fragment, true)?)
+}
 
-    if let Some(prev) = Shaders::get(renderer).replace_custom_resize_program(program) {
-        if let Err(err) = prev.destroy(renderer) {
-            warn!("error destroying previous custom resize shader: {err:?}");
+const RESIZE_MAIN: &str = "niri_resize_main()";
+const RESIZE_WRAPPER: &str = r#"
+vec4 niri_resize_main() {
+    vec3 coords_curr_geo = niri_input_to_curr_geo * vec3(niri_v_coords, 1.0);
+    vec3 size_curr_geo = vec3(niri_curr_geo_size, 1.0);
+    vec4 color = resize_color(coords_curr_geo, size_curr_geo);
+    if (niri_clip_to_geometry == 1.0) {
+        if (coords_curr_geo.x < 0.0 || 1.0 < coords_curr_geo.x
+                || coords_curr_geo.y < 0.0 || 1.0 < coords_curr_geo.y) {
+            color = vec4(0.0);
+        } else {
+            color = color * niri_rounding_alpha(coords_curr_geo.xy * size_curr_geo.xy, size_curr_geo.xy, niri_corner_radius);
         }
     }
+    return color;
 }
+"#;
 
-fn compile_close_program(
-    renderer: &mut GlesRenderer,
-    src: &str,
-) -> Result<ShaderProgram, GlesError> {
-    let mut program = include_str!("close_prelude.frag").to_string();
-    program.push_str(src);
-    program.push_str(include_str!("close_epilogue.frag"));
-
-    ShaderProgram::compile(
-        renderer,
-        &program,
-        &[
-            UniformName::new("niri_input_to_geo", UniformType::Matrix3x3),
-            UniformName::new("niri_geo_size", UniformType::_2f),
-            UniformName::new("niri_geo_to_tex", UniformType::Matrix3x3),
-            UniformName::new("niri_progress", UniformType::_1f),
-            UniformName::new("niri_clamped_progress", UniformType::_1f),
-            UniformName::new("niri_random_seed", UniformType::_1f),
-        ],
-        &["niri_tex"],
-    )
-}
-
-pub fn set_custom_close_program(renderer: &mut GlesRenderer, src: Option<&str>) {
-    let program = if let Some(src) = src {
-        match compile_close_program(renderer, src) {
-            Ok(program) => Some(program),
+fn set_custom(
+    renderer: &mut VulkanRenderer,
+    src: Option<&str>,
+    what: &str,
+    main: &str,
+    wrapper: &str,
+    cell: fn(&Shaders) -> &Cell<Option<VulkanPipeline>>,
+) {
+    let pipeline = match src {
+        Some(src) => match compile_custom(renderer, &format!("{src}\n{wrapper}"), main) {
+            Ok(pipeline) => Some(pipeline),
             Err(err) => {
-                warn!("error compiling custom close shader: {err:?}");
+                warn!("error compiling custom {what} shader: {err:?}");
                 return;
             }
-        }
-    } else {
-        None
-    };
-
-    if let Some(prev) = Shaders::get(renderer).replace_custom_close_program(program) {
-        if let Err(err) = prev.destroy(renderer) {
-            warn!("error destroying previous custom close shader: {err:?}");
-        }
-    }
-}
-
-fn compile_open_program(
-    renderer: &mut GlesRenderer,
-    src: &str,
-) -> Result<ShaderProgram, GlesError> {
-    let mut program = include_str!("open_prelude.frag").to_string();
-    program.push_str(src);
-    program.push_str(include_str!("open_epilogue.frag"));
-
-    ShaderProgram::compile(
-        renderer,
-        &program,
-        &[
-            UniformName::new("niri_input_to_geo", UniformType::Matrix3x3),
-            UniformName::new("niri_geo_size", UniformType::_2f),
-            UniformName::new("niri_geo_to_tex", UniformType::Matrix3x3),
-            UniformName::new("niri_progress", UniformType::_1f),
-            UniformName::new("niri_clamped_progress", UniformType::_1f),
-            UniformName::new("niri_random_seed", UniformType::_1f),
-        ],
-        &["niri_tex"],
-    )
-}
-
-pub fn set_custom_open_program(renderer: &mut GlesRenderer, src: Option<&str>) {
-    let program = if let Some(src) = src {
-        match compile_open_program(renderer, src) {
-            Ok(program) => Some(program),
-            Err(err) => {
-                warn!("error compiling custom open shader: {err:?}");
-                return;
-            }
-        }
-    } else {
-        None
-    };
-
-    if let Some(prev) = Shaders::get(renderer).replace_custom_open_program(program) {
-        if let Err(err) = prev.destroy(renderer) {
-            warn!("error destroying previous custom open shader: {err:?}");
-        }
-    }
-}
-
-pub fn mat3_uniform(name: &str, mat: Mat3) -> Uniform<'_> {
-    Uniform::new(
-        name,
-        UniformValue::Matrix3x3 {
-            matrices: vec![mat.to_cols_array()],
-            transpose: false,
         },
-    )
+        None => None,
+    };
+    cell(Shaders::get(renderer)).set(pipeline);
+}
+
+pub fn set_custom_resize_program(renderer: &mut VulkanRenderer, src: Option<&str>) {
+    set_custom(renderer, src, "resize", RESIZE_MAIN, RESIZE_WRAPPER, |s| &s.custom_resize);
+}
+
+pub fn set_custom_close_program(renderer: &mut VulkanRenderer, src: Option<&str>) {
+    set_custom(
+        renderer,
+        src,
+        "close",
+        "close_color(niri_input_to_geo * vec3(niri_v_coords, 1.0), vec3(niri_geo_size, 1.0))",
+        "",
+        |s| &s.custom_close,
+    );
+}
+
+pub fn set_custom_open_program(renderer: &mut VulkanRenderer, src: Option<&str>) {
+    set_custom(
+        renderer,
+        src,
+        "open",
+        "open_color(niri_input_to_geo * vec3(niri_v_coords, 1.0), vec3(niri_geo_size, 1.0))",
+        "",
+        |s| &s.custom_open,
+    );
 }

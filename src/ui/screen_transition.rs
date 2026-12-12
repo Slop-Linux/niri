@@ -1,11 +1,10 @@
 use std::time::Duration;
 
 use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::gles::GlesTexture;
+use smithay::backend::renderer::vulkan::VulkanTexture;
 use smithay::utils::{Scale, Transform};
 
 use crate::animation::Clock;
-use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
 use crate::render_helpers::RenderTarget;
 
@@ -15,7 +14,7 @@ pub const DURATION: Duration = Duration::from_millis(500);
 #[derive(Debug)]
 pub struct ScreenTransition {
     /// Texture to crossfade from for each render target.
-    from_texture: [TextureBuffer<GlesTexture>; 3],
+    from_texture: [TextureBuffer<VulkanTexture>; 3],
     /// Monotonic time when to start the crossfade.
     start_at: Duration,
     /// Clock to drive animations.
@@ -24,7 +23,7 @@ pub struct ScreenTransition {
 
 impl ScreenTransition {
     pub fn new(
-        from_texture: [TextureBuffer<GlesTexture>; 3],
+        from_texture: [TextureBuffer<VulkanTexture>; 3],
         delay: Duration,
         clock: Clock,
     ) -> Self {
@@ -47,7 +46,7 @@ impl ScreenTransition {
         }
     }
 
-    pub fn render(&self, target: RenderTarget) -> PrimaryGpuTextureRenderElement {
+    pub fn render(&self, target: RenderTarget) -> TextureRenderElement<VulkanTexture> {
         // Screen transition ignores animation slowdown.
         let now = self.clock.now_unadjusted();
 
@@ -65,7 +64,7 @@ impl ScreenTransition {
             RenderTarget::ScreenCapture => 2,
         };
 
-        PrimaryGpuTextureRenderElement(TextureRenderElement::from_texture_buffer(
+        (TextureRenderElement::from_texture_buffer(
             self.from_texture[idx].clone(),
             (0., 0.),
             alpha,

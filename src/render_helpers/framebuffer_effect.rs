@@ -4,19 +4,17 @@ use glam::{Mat3, Vec2};
 use niri_config::CornerRadius;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Element, Id, RenderElement};
-use smithay::backend::renderer::gles::{
-    ffi, GlesError, GlesFrame, GlesRenderer, GlesTexture, Uniform,
+use smithay::backend::renderer::vulkan::{
+    ffi, VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture, Uniform,
 };
 use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{Frame as _, FrameContext, Offscreen, Texture as _};
-use smithay::gpu_span_location;
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Rectangle, Scale, Transform};
 
-use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
 use crate::render_helpers::background_effect::RenderParams;
 use crate::render_helpers::blur::{Blur, BlurOptions};
-use crate::render_helpers::renderer::AsGlesFrame as _;
+use crate::render_helpers::renderer::AsVulkanFrame as _;
 use crate::render_helpers::shaders::{mat3_uniform, Shaders};
 use crate::utils::region::TransformedRegion;
 
@@ -42,9 +40,9 @@ pub struct FramebufferEffectElement {
 
 #[derive(Debug)]
 struct Inner {
-    framebuffer: Option<GlesTexture>,
+    framebuffer: Option<VulkanTexture>,
     blur: Option<Blur>,
-    intermediate: Option<GlesTexture>,
+    intermediate: Option<VulkanTexture>,
     /// Reusable storage for subregion-filtered damage rects.
     subregion_damage: Vec<Rectangle<i32, Physical>>,
 }
@@ -152,14 +150,14 @@ impl Element for FramebufferEffectElement {
     }
 }
 
-impl RenderElement<GlesRenderer> for FramebufferEffectElement {
+impl RenderElement<VulkanRenderer> for FramebufferEffectElement {
     fn capture_framebuffer(
         &self,
-        frame: &mut GlesFrame<'_, '_>,
+        frame: &mut VulkanFrame<'_, '_>,
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         cache: &UserDataMap,
-    ) -> Result<(), GlesError> {
+    ) -> Result<(), VulkanError> {
         let _span = tracy_client::span!("FramebufferEffectElement::capture_framebuffer");
         let location = gpu_span_location!("FramebufferEffectElement::capture_framebuffer");
         frame.with_gpu_span(location, |frame| {
@@ -245,7 +243,7 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                 }
             }
 
-            // We can't use renderer.with_context() as that will reset the GlesFrame binding that we
+            // We can't use renderer.with_context() as that will reset the VulkanFrame binding that we
             // want to blit from.
             drop(guard);
 
@@ -284,14 +282,14 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
                     ffi::LINEAR,
                 );
 
-                // Restore state set by GlesFrame that we just modified.
+                // Restore state set by VulkanFrame that we just modified.
                 gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, current_fbo as u32);
                 gl.Enable(ffi::SCISSOR_TEST);
 
                 gl.DeleteFramebuffers(1, &mut fbo as *mut _);
 
                 if gl.GetError() != ffi::NO_ERROR {
-                    Err(GlesError::BlitError)
+                    Err(VulkanError::BlitError)
                 } else {
                     Ok(())
                 }
@@ -320,13 +318,13 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
 
     fn draw(
         &self,
-        frame: &mut GlesFrame<'_, '_>,
+        frame: &mut VulkanFrame<'_, '_>,
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         _opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
-    ) -> Result<(), GlesError> {
+    ) -> Result<(), VulkanError> {
         let Some(cache) = cache else {
             return Ok(());
         };
@@ -409,44 +407,9 @@ impl RenderElement<GlesRenderer> for FramebufferEffectElement {
     }
 }
 
-impl<'render> RenderElement<TtyRenderer<'render>> for FramebufferEffectElement {
-    fn capture_framebuffer(
-        &self,
-        frame: &mut TtyFrame<'_, '_, '_>,
-        src: Rectangle<f64, Buffer>,
-        dst: Rectangle<i32, Physical>,
-        cache: &UserDataMap,
-    ) -> Result<(), TtyRendererError<'render>> {
-        let gles_frame = frame.as_gles_frame();
-        RenderElement::<GlesRenderer>::capture_framebuffer(&self, gles_frame, src, dst, cache)?;
-        Ok(())
-    }
-
-    fn draw(
-        &self,
-        frame: &mut TtyFrame<'_, '_, '_>,
-        src: Rectangle<f64, Buffer>,
-        dst: Rectangle<i32, Physical>,
-        damage: &[Rectangle<i32, Physical>],
-        opaque_regions: &[Rectangle<i32, Physical>],
-        cache: Option<&UserDataMap>,
-    ) -> Result<(), TtyRendererError<'render>> {
-        let gles_frame = frame.as_gles_frame();
-        RenderElement::<GlesRenderer>::draw(
-            &self,
-            gles_frame,
-            src,
-            dst,
-            damage,
-            opaque_regions,
-            cache,
-        )?;
-        Ok(())
-    }
-}
 
 impl Inner {
-    fn new(renderer: &mut GlesRenderer) -> Self {
+    fn new(renderer: &mut VulkanRenderer) -> Self {
         Inner {
             framebuffer: None,
             blur: Blur::new(renderer),

@@ -1,10 +1,8 @@
 use smithay::backend::allocator::dmabuf::Dmabuf;
-use smithay::backend::renderer::gles::{GlesFrame, GlesRenderer, GlesTexture};
+use smithay::backend::renderer::vulkan::{VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture};
 use smithay::backend::renderer::{
-    Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, RendererSuper, Texture,
+    Bind, ExportMem, ImportAll, ImportMem, Offscreen, Renderer, Texture,
 };
-
-use crate::backend::tty::{TtyFrame, TtyRenderer};
 
 /// Trait with our main renderer requirements to save on the typing.
 pub trait NiriRenderer:
@@ -12,63 +10,41 @@ pub trait NiriRenderer:
     + ImportMem
     + ExportMem
     + Bind<Dmabuf>
-    + Offscreen<GlesTexture>
+    + Offscreen<VulkanTexture>
     + Renderer<TextureId = Self::NiriTextureId, Error = Self::NiriError>
-    + AsGlesRenderer
+    + AsVulkanRenderer
 {
     // Associated types to work around the instability of associated type bounds.
     type NiriTextureId: Texture + Clone + Send + 'static;
-    type NiriError: std::error::Error
-        + Send
-        + Sync
-        + From<<GlesRenderer as RendererSuper>::Error>
-        + 'static;
+    type NiriError: std::error::Error + Send + Sync + From<VulkanError> + 'static;
 }
 
-impl<R> NiriRenderer for R
-where
-    R: ImportAll + ImportMem + ExportMem + Bind<Dmabuf> + Offscreen<GlesTexture> + AsGlesRenderer,
-    R::TextureId: Texture + Clone + Send + 'static,
-    R::Error:
-        std::error::Error + Send + Sync + From<<GlesRenderer as RendererSuper>::Error> + 'static,
-{
-    type NiriTextureId = R::TextureId;
-    type NiriError = R::Error;
+impl NiriRenderer for VulkanRenderer {
+    type NiriTextureId = VulkanTexture;
+    type NiriError = VulkanError;
 }
 
-/// Trait for getting the underlying `GlesRenderer`.
-pub trait AsGlesRenderer {
-    fn as_gles_renderer(&mut self) -> &mut GlesRenderer;
+/// Trait for getting the underlying `VulkanRenderer`.
+pub trait AsVulkanRenderer {
+    fn as_vulkan_renderer(&mut self) -> &mut VulkanRenderer;
 }
 
-impl AsGlesRenderer for GlesRenderer {
-    fn as_gles_renderer(&mut self) -> &mut GlesRenderer {
+impl AsVulkanRenderer for VulkanRenderer {
+    fn as_vulkan_renderer(&mut self) -> &mut VulkanRenderer {
         self
     }
 }
 
-impl AsGlesRenderer for TtyRenderer<'_> {
-    fn as_gles_renderer(&mut self) -> &mut GlesRenderer {
-        self.as_mut()
-    }
-}
-
-/// Trait for getting the underlying `GlesFrame`.
-pub trait AsGlesFrame<'frame, 'buffer>
+/// Trait for getting the underlying `VulkanFrame`.
+pub trait AsVulkanFrame<'frame, 'buffer>
 where
     Self: 'frame,
 {
-    fn as_gles_frame(&mut self) -> &mut GlesFrame<'frame, 'buffer>;
+    fn as_vulkan_frame(&mut self) -> &mut VulkanFrame<'frame, 'buffer>;
 }
 
-impl<'frame, 'buffer> AsGlesFrame<'frame, 'buffer> for GlesFrame<'frame, 'buffer> {
-    fn as_gles_frame(&mut self) -> &mut GlesFrame<'frame, 'buffer> {
+impl<'frame, 'buffer> AsVulkanFrame<'frame, 'buffer> for VulkanFrame<'frame, 'buffer> {
+    fn as_vulkan_frame(&mut self) -> &mut VulkanFrame<'frame, 'buffer> {
         self
-    }
-}
-
-impl<'frame, 'buffer> AsGlesFrame<'frame, 'buffer> for TtyFrame<'_, 'frame, 'buffer> {
-    fn as_gles_frame(&mut self) -> &mut GlesFrame<'frame, 'buffer> {
-        self.as_mut()
     }
 }

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use glam::{Mat3, Vec2};
@@ -6,17 +5,17 @@ use niri_config::{
     Color, CornerRadius, GradientColorSpace, GradientInterpolation, HueInterpolation,
 };
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
-use smithay::backend::renderer::gles::{GlesError, GlesFrame, GlesRenderer, Uniform};
+use smithay::backend::renderer::vulkan::{VulkanError, VulkanFrame, VulkanRenderer};
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
-use smithay::gpu_span_location;
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use super::renderer::NiriRenderer;
 use super::shader_element::ShaderRenderElement;
-use super::shaders::{mat3_uniform, ProgramType, Shaders};
-use crate::backend::tty::{TtyFrame, TtyRenderer, TtyRendererError};
-use crate::render_helpers::renderer::AsGlesFrame as _;
+use super::renderer::AsVulkanRenderer as _;
+use super::shaders::{ProgramType, Shaders};
+use super::vk::{rows, NiriQuad, KIND_BORDER};
+use crate::render_helpers::renderer::AsVulkanFrame as _;
 
 /// Renders a wide variety of borders and border parts.
 ///
@@ -201,20 +200,18 @@ impl BorderRenderElement {
             None,
             scale,
             alpha,
-            Rc::new([
-                Uniform::new("colorspace", colorspace),
-                Uniform::new("hue_interpolation", hue_interpolation),
-                Uniform::new("color_from", color_from.to_array_unpremul()),
-                Uniform::new("color_to", color_to.to_array_unpremul()),
-                Uniform::new("grad_offset", grad_offset.to_array()),
-                Uniform::new("grad_width", w),
-                Uniform::new("grad_vec", grad_vec.to_array()),
-                mat3_uniform("input_to_geo", input_to_geo),
-                Uniform::new("geo_size", geo_size.to_array()),
-                Uniform::new("outer_radius", <[f32; 4]>::from(corner_radius)),
-                Uniform::new("border_width", border_width),
-            ]),
-            HashMap::new(),
+            NiriQuad {
+                kind: KIND_BORDER,
+                a: rows(input_to_geo),
+                color0: color_from.to_array_unpremul(),
+                color1: color_to.to_array_unpremul(),
+                radius0: <[f32; 4]>::from(corner_radius),
+                params0: [geo_size.x, geo_size.y, 0., 0.],
+                params1: [grad_offset.x, grad_offset.y, w, border_width],
+                params2: [grad_vec.x, grad_vec.y, colorspace, hue_interpolation],
+                ..Default::default()
+            },
+            [None, None],
         );
     }
 
@@ -224,9 +221,7 @@ impl BorderRenderElement {
     }
 
     pub fn has_shader(renderer: &mut impl NiriRenderer) -> bool {
-        Shaders::get(renderer)
-            .program(ProgramType::Border)
-            .is_some()
+        Shaders::get(renderer.as_vulkan_renderer()).has(ProgramType::Border)
     }
 }
 
@@ -278,19 +273,19 @@ impl Element for BorderRenderElement {
     }
 }
 
-impl RenderElement<GlesRenderer> for BorderRenderElement {
+impl RenderElement<VulkanRenderer> for BorderRenderElement {
     fn draw(
         &self,
-        frame: &mut GlesFrame<'_, '_>,
+        frame: &mut VulkanFrame<'_, '_>,
         src: Rectangle<f64, Buffer>,
         dst: Rectangle<i32, Physical>,
         damage: &[Rectangle<i32, Physical>],
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
-    ) -> Result<(), GlesError> {
+    ) -> Result<(), VulkanError> {
         let _span = tracy_client::span!("BorderRenderElement::draw");
-        frame.with_gpu_span(gpu_span_location!("BorderRenderElement::draw"), |frame| {
-            RenderElement::<GlesRenderer>::draw(
+        {
+            RenderElement::<VulkanRenderer>::draw(
                 &self.inner,
                 frame,
                 src,
@@ -299,33 +294,11 @@ impl RenderElement<GlesRenderer> for BorderRenderElement {
                 opaque_regions,
                 cache,
             )
-        })
+        }
     }
 
-    fn underlying_storage(&self, renderer: &mut GlesRenderer) -> Option<UnderlyingStorage<'_>> {
+    fn underlying_storage(&self, renderer: &mut VulkanRenderer) -> Option<UnderlyingStorage<'_>> {
         self.inner.underlying_storage(renderer)
     }
 }
 
-impl<'render> RenderElement<TtyRenderer<'render>> for BorderRenderElement {
-    fn draw(
-        &self,
-        frame: &mut TtyFrame<'_, '_, '_>,
-        src: Rectangle<f64, Buffer>,
-        dst: Rectangle<i32, Physical>,
-        damage: &[Rectangle<i32, Physical>],
-        opaque_regions: &[Rectangle<i32, Physical>],
-        cache: Option<&UserDataMap>,
-    ) -> Result<(), TtyRendererError<'render>> {
-        let frame = frame.as_gles_frame();
-        RenderElement::<GlesRenderer>::draw(self, frame, src, dst, damage, opaque_regions, cache)?;
-        Ok(())
-    }
-
-    fn underlying_storage(
-        &self,
-        renderer: &mut TtyRenderer<'render>,
-    ) -> Option<UnderlyingStorage<'_>> {
-        self.inner.underlying_storage(renderer)
-    }
-}

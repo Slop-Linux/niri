@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use anyhow::Context as _;
@@ -7,7 +6,7 @@ use smithay::backend::renderer::element::utils::{
     Relocate, RelocateRenderElement, RescaleRenderElement,
 };
 use smithay::backend::renderer::element::{Element as _, Kind, RenderElement};
-use smithay::backend::renderer::gles::{GlesRenderer, Uniform};
+use smithay::backend::renderer::vulkan::{VulkanRenderer};
 use smithay::backend::renderer::Texture;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 
@@ -15,7 +14,8 @@ use crate::animation::Animation;
 use crate::niri_render_elements;
 use crate::render_helpers::offscreen::{OffscreenBuffer, OffscreenData, OffscreenRenderElement};
 use crate::render_helpers::shader_element::ShaderRenderElement;
-use crate::render_helpers::shaders::{mat3_uniform, ProgramType, Shaders};
+use crate::render_helpers::shaders::{ProgramType, Shaders};
+use crate::render_helpers::vk::{rows, NiriQuad, KIND_CUSTOM};
 
 #[derive(Debug)]
 pub struct OpenAnimation {
@@ -48,8 +48,8 @@ impl OpenAnimation {
     // then rendered elsewhere.
     pub fn render(
         &self,
-        renderer: &mut GlesRenderer,
-        elements: &[impl RenderElement<GlesRenderer>],
+        renderer: &mut VulkanRenderer,
+        elements: &[impl RenderElement<VulkanRenderer>],
         geo_size: Size<f64, Logical>,
         location: Point<f64, Logical>,
         scale: Scale<f64>,
@@ -103,15 +103,15 @@ impl OpenAnimation {
                 None,
                 scale.x as f32,
                 alpha,
-                Rc::new([
-                    mat3_uniform("niri_input_to_geo", input_to_geo),
-                    Uniform::new("niri_geo_size", geo_size.to_array()),
-                    mat3_uniform("niri_geo_to_tex", geo_to_tex),
-                    Uniform::new("niri_progress", progress as f32),
-                    Uniform::new("niri_clamped_progress", clamped_progress as f32),
-                    Uniform::new("niri_random_seed", self.random_seed),
-                ]),
-                HashMap::from([(String::from("niri_tex"), texture.clone())]),
+                NiriQuad {
+                    kind: KIND_CUSTOM,
+                    a: rows(input_to_geo),
+                    b: rows(geo_to_tex),
+                    params0: [geo_size.x, geo_size.y, 0., 0.],
+                    params1: [progress as f32, clamped_progress as f32, self.random_seed, 0.],
+                    ..Default::default()
+                },
+                [Some(texture.clone()), None],
                 Kind::Unspecified,
             )
             .with_location(area.loc);

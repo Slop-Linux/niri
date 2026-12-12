@@ -5,7 +5,7 @@ use niri_config::utils::MergeWith as _;
 use niri_config::{Color, CornerRadius, GradientInterpolation};
 use niri_ipc::WindowLayout;
 use smithay::backend::renderer::element::{Element, Kind};
-use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::vulkan::VulkanRenderer;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size};
 
 use super::focus_ring::{FocusRing, FocusRingRenderElement};
@@ -137,7 +137,7 @@ niri_render_elements! {
 }
 
 pub type TileRenderSnapshot =
-    RenderSnapshot<TileRenderElement<GlesRenderer>, TileRenderElement<GlesRenderer>>;
+    RenderSnapshot<TileRenderElement<VulkanRenderer>, TileRenderElement<VulkanRenderer>>;
 
 #[derive(Debug)]
 struct ResizeAnimation {
@@ -1088,7 +1088,7 @@ impl<W: LayoutElement> Tile<W> {
         let mut pushed_resize = false;
         if let Some(resize) = &self.resize_animation {
             if ResizeRenderElement::has_shader(ctx.renderer) {
-                let mut ctx = ctx.as_gles();
+                let mut ctx = ctx.as_vulkan();
 
                 if let Some(texture_from) = resize.snapshot.texture(ctx.r(), scale) {
                     let mut window_elements = Vec::new();
@@ -1303,7 +1303,7 @@ impl<W: LayoutElement> Tile<W> {
 
         let surface_anim_scale = animated_window_size / window_size;
         self.window.render_background_effect(
-            ctx.as_gles(),
+            ctx.as_vulkan(),
             area,
             self.scale,
             clip_to_geometry,
@@ -1335,7 +1335,7 @@ impl<W: LayoutElement> Tile<W> {
         self.window().set_offscreen_data(None);
 
         if let Some(open) = &self.open_animation {
-            let mut ctx = ctx.as_gles();
+            let mut ctx = ctx.as_vulkan();
             let mut elements = Vec::new();
             self.render_inner(
                 ctx.r(),
@@ -1362,7 +1362,7 @@ impl<W: LayoutElement> Tile<W> {
                 }
             }
         } else if let Some(alpha) = &self.alpha_animation {
-            let mut ctx = ctx.as_gles();
+            let mut ctx = ctx.as_vulkan();
             let mut elements = Vec::new();
             self.render_inner(
                 ctx.r(),
@@ -1393,7 +1393,7 @@ impl<W: LayoutElement> Tile<W> {
 
     pub fn store_unmap_snapshot_if_empty(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         xray: Option<&mut Xray>,
         xray_has_blocked_out_layers: bool,
         xray_pos: XrayPos,
@@ -1408,7 +1408,7 @@ impl<W: LayoutElement> Tile<W> {
 
     fn render_snapshot(
         &self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         mut xray: Option<&mut Xray>,
         xray_has_blocked_out_layers: bool,
         xray_pos: XrayPos,

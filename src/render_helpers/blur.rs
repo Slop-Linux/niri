@@ -4,9 +4,8 @@ use std::rc::Rc;
 
 use anyhow::{ensure, Context as _};
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::gles::{ffi, link_program, GlesError, GlesRenderer, GlesTexture};
+use smithay::backend::renderer::vulkan::{ffi, link_program, VulkanError, VulkanRenderer, VulkanTexture};
 use smithay::backend::renderer::{ContextId, Renderer as _, Texture as _};
-use smithay::gpu_span_location;
 use smithay::utils::{Buffer, Size};
 
 use crate::render_helpers::shaders::Shaders;
@@ -15,11 +14,11 @@ use crate::render_helpers::shaders::Shaders;
 pub struct Blur {
     program: BlurProgram,
     /// Context ID of the renderer that created the program and the textures.
-    renderer_context_id: ContextId<GlesTexture>,
+    renderer_context_id: ContextId<VulkanTexture>,
     /// Output texture followed by intermediate textures, large to small.
     ///
     /// Created lazily and stored here to avoid recreating blur textures frequently.
-    textures: Vec<GlesTexture>,
+    textures: Vec<VulkanTexture>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -55,7 +54,7 @@ struct BlurProgramInternal {
     attrib_vert: ffi::types::GLint,
 }
 
-unsafe fn compile_program(gl: &ffi::Gles2, src: &str) -> Result<BlurProgramInternal, GlesError> {
+unsafe fn compile_program(gl: &ffi::Gles2, src: &str) -> Result<BlurProgramInternal, VulkanError> {
     let program = unsafe { link_program(gl, include_str!("shaders/blur.vert"), src)? };
 
     let vert = c"vert";
@@ -73,7 +72,7 @@ unsafe fn compile_program(gl: &ffi::Gles2, src: &str) -> Result<BlurProgramInter
 }
 
 impl BlurProgram {
-    pub fn compile(renderer: &mut GlesRenderer) -> anyhow::Result<Self> {
+    pub fn compile(renderer: &mut VulkanRenderer) -> anyhow::Result<Self> {
         renderer
             .with_context(move |gl| unsafe {
                 let down = compile_program(gl, include_str!("shaders/blur_down.frag"))
@@ -85,7 +84,7 @@ impl BlurProgram {
             .context("error making GL context current")?
     }
 
-    pub fn destroy(self, renderer: &mut GlesRenderer) -> Result<(), GlesError> {
+    pub fn destroy(self, renderer: &mut VulkanRenderer) -> Result<(), VulkanError> {
         renderer.with_context(move |gl| unsafe {
             gl.DeleteProgram(self.0.down.program);
             gl.DeleteProgram(self.0.up.program);
@@ -94,7 +93,7 @@ impl BlurProgram {
 }
 
 impl Blur {
-    pub fn new(renderer: &mut GlesRenderer) -> Option<Self> {
+    pub fn new(renderer: &mut VulkanRenderer) -> Option<Self> {
         let program = Shaders::get(renderer).blur.clone()?;
         Some(Self {
             program,
@@ -103,14 +102,14 @@ impl Blur {
         })
     }
 
-    pub fn context_id(&self) -> ContextId<GlesTexture> {
+    pub fn context_id(&self) -> ContextId<VulkanTexture> {
         self.renderer_context_id.clone()
     }
 
     pub fn prepare_textures(
         &mut self,
-        mut create_texture: impl FnMut(Fourcc, Size<i32, Buffer>) -> Result<GlesTexture, GlesError>,
-        source: &GlesTexture,
+        mut create_texture: impl FnMut(Fourcc, Size<i32, Buffer>) -> Result<VulkanTexture, VulkanError>,
+        source: &VulkanTexture,
         options: BlurOptions,
     ) -> anyhow::Result<()> {
         let _span = tracy_client::span!("Blur::prepare_textures");
@@ -152,7 +151,7 @@ impl Blur {
 
             // debug!("creating texture for step {i} sized {w} × {h}");
 
-            let texture: GlesTexture =
+            let texture: VulkanTexture =
                 create_texture(Fourcc::Abgr8888, size).context("error creating texture")?;
             self.textures.push(texture);
         }
@@ -165,10 +164,10 @@ impl Blur {
 
     pub fn render(
         &mut self,
-        renderer: &mut GlesRenderer,
-        source: &GlesTexture,
+        renderer: &mut VulkanRenderer,
+        source: &VulkanTexture,
         options: BlurOptions,
-    ) -> anyhow::Result<GlesTexture> {
+    ) -> anyhow::Result<VulkanTexture> {
         let _span = tracy_client::span!("Blur::render");
         trace!("rendering blur");
 

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use anyhow::Context as _;
@@ -9,16 +8,16 @@ use smithay::backend::renderer::element::utils::{
     Relocate, RelocateRenderElement, RescaleRenderElement,
 };
 use smithay::backend::renderer::element::{Kind, RenderElement};
-use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture, Uniform};
+use smithay::backend::renderer::vulkan::{VulkanRenderer, VulkanTexture};
 use smithay::backend::renderer::Texture;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Size, Transform};
 use smithay::wayland::compositor::{Blocker, BlockerState};
 
 use crate::animation::Animation;
 use crate::niri_render_elements;
-use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::shader_element::ShaderRenderElement;
-use crate::render_helpers::shaders::{mat3_uniform, ProgramType, Shaders};
+use crate::render_helpers::shaders::{ProgramType, Shaders};
+use crate::render_helpers::vk::{rows, NiriQuad, KIND_CUSTOM};
 use crate::render_helpers::snapshot::RenderSnapshot;
 use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
 use crate::render_helpers::{render_to_encompassing_texture, RenderCtx, RenderTarget};
@@ -27,16 +26,16 @@ use crate::utils::transaction::TransactionBlocker;
 #[derive(Debug)]
 pub struct ClosingWindow {
     /// Contents of the window.
-    buffer: TextureBuffer<GlesTexture>,
+    buffer: TextureBuffer<VulkanTexture>,
 
     /// Contents that are not blocked out, but the background is blocked out.
     ///
     /// If `None` then the background doesn't have any blocked-out surfaces, and normal `buffer`
     /// can be used instead.
-    buffer_with_blocked_out_bg: Option<TextureBuffer<GlesTexture>>,
+    buffer_with_blocked_out_bg: Option<TextureBuffer<VulkanTexture>>,
 
     /// Blocked-out contents of the window.
-    blocked_out_buffer: TextureBuffer<GlesTexture>,
+    blocked_out_buffer: TextureBuffer<VulkanTexture>,
 
     /// Where the window should be blocked out from.
     block_out_from: Option<BlockOutFrom>,
@@ -65,7 +64,7 @@ pub struct ClosingWindow {
 
 niri_render_elements! {
     ClosingWindowRenderElement => {
-        Texture = RelocateRenderElement<RescaleRenderElement<PrimaryGpuTextureRenderElement>>,
+        Texture = RelocateRenderElement<RescaleRenderElement<TextureRenderElement<VulkanTexture>>>,
         Shader = ShaderRenderElement,
     }
 }
@@ -94,8 +93,8 @@ impl AnimationState {
 }
 
 impl ClosingWindow {
-    pub fn new<E: RenderElement<GlesRenderer>>(
-        renderer: &mut GlesRenderer,
+    pub fn new<E: RenderElement<VulkanRenderer>>(
+        renderer: &mut VulkanRenderer,
         snapshot: RenderSnapshot<E, E>,
         scale: Scale<f64>,
         geo_size: Size<f64, Logical>,
@@ -178,7 +177,7 @@ impl ClosingWindow {
 
     pub fn render(
         &self,
-        ctx: RenderCtx<GlesRenderer>,
+        ctx: RenderCtx<VulkanRenderer>,
         view_rect: Rectangle<f64, Logical>,
         scale: Scale<f64>,
     ) -> ClosingWindowRenderElement {
@@ -204,7 +203,7 @@ impl ClosingWindow {
                     Kind::Unspecified,
                 );
 
-                let elem = PrimaryGpuTextureRenderElement(elem);
+                let elem = (elem);
                 let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), 1.);
 
                 let mut location = self.pos + offset;
@@ -256,15 +255,15 @@ impl ClosingWindow {
                 None,
                 scale.x as f32,
                 1.,
-                Rc::new([
-                    mat3_uniform("niri_input_to_geo", input_to_geo),
-                    Uniform::new("niri_geo_size", geo_size.to_array()),
-                    mat3_uniform("niri_geo_to_tex", geo_to_tex),
-                    Uniform::new("niri_progress", progress as f32),
-                    Uniform::new("niri_clamped_progress", clamped_progress as f32),
-                    Uniform::new("niri_random_seed", self.random_seed),
-                ]),
-                HashMap::from([(String::from("niri_tex"), buffer.texture().clone())]),
+                NiriQuad {
+                    kind: KIND_CUSTOM,
+                    a: rows(input_to_geo),
+                    b: rows(geo_to_tex),
+                    params0: [geo_size.x, geo_size.y, 0., 0.],
+                    params1: [progress as f32, clamped_progress as f32, self.random_seed, 0.],
+                    ..Default::default()
+                },
+                [Some(buffer.texture().clone()), None],
                 Kind::Unspecified,
             )
             .with_location(Point::from((0., 0.)))
@@ -280,7 +279,7 @@ impl ClosingWindow {
             Kind::Unspecified,
         );
 
-        let elem = PrimaryGpuTextureRenderElement(elem);
+        let elem = (elem);
 
         let center = self.geo_size.to_point().downscale(2.);
         let elem = RescaleRenderElement::from_element(

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use niri_config::utils::MergeWith as _;
 use niri_config::{PresetSize, RelativeTo};
 use niri_ipc::{PositionChange, SizeChange, WindowLayout};
-use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::vulkan::VulkanRenderer;
 use smithay::utils::{Logical, Point, Rectangle, Scale, Serial, Size};
 
 use super::closing_window::{ClosingWindow, ClosingWindowRenderElement};
@@ -544,7 +544,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
 
     pub fn start_close_animation_for_window(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         id: &W::Id,
         blocker: TransactionBlocker,
     ) {
@@ -594,7 +594,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
 
     pub fn start_close_animation_for_tile(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         snapshot: TileRenderSnapshot,
         tile_size: Size<f64, Logical>,
         tile_pos: Point<f64, Logical>,
@@ -1070,7 +1070,7 @@ impl<W: LayoutElement> FloatingSpace<W> {
         //
         // FIXME: I guess this should rather preserve the stacking order when the window is closed.
         for closing in self.closing_windows.iter().rev() {
-            let elem = closing.render(ctx.as_gles(), view_rect, scale);
+            let elem = closing.render(ctx.as_vulkan(), view_rect, scale);
             push(elem.into());
         }
 

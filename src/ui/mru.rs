@@ -17,7 +17,7 @@ use smithay::backend::renderer::element::utils::{
     Relocate, RelocateRenderElement, RescaleRenderElement,
 };
 use smithay::backend::renderer::element::Kind;
-use smithay::backend::renderer::gles::{GlesRenderer, GlesTexture};
+use smithay::backend::renderer::vulkan::{VulkanRenderer, VulkanTexture};
 use smithay::backend::renderer::Color32F;
 use smithay::input::keyboard::Keysym;
 use smithay::output::Output;
@@ -32,7 +32,6 @@ use crate::render_helpers::border::BorderRenderElement;
 use crate::render_helpers::clipped_surface::ClippedSurfaceRenderElement;
 use crate::render_helpers::gradient_fade_texture::GradientFadeTextureRenderElement;
 use crate::render_helpers::offscreen::{OffscreenBuffer, OffscreenRenderElement};
-use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::texture::{TextureBuffer, TextureRenderElement};
@@ -118,7 +117,7 @@ niri_render_elements! {
 niri_render_elements! {
     WindowMruUiRenderElement<R> => {
         SolidColor = SolidColorRenderElement,
-        TextureElement = PrimaryGpuTextureRenderElement,
+        TextureElement = TextureRenderElement<VulkanTexture>,
         GradientFadeElem = GradientFadeTextureRenderElement,
         FocusRing = FocusRingRenderElement,
         Offscreen = OffscreenRenderElement,
@@ -185,7 +184,7 @@ struct MoveAnimation {
     from: f64,
 }
 
-type MruTexture = TextureBuffer<GlesTexture>;
+type MruTexture = TextureBuffer<VulkanTexture>;
 
 /// Cached title texture.
 #[derive(Debug, Default)]
@@ -324,7 +323,7 @@ impl Thumbnail {
 
     fn title_texture(
         &self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         mapped: &Mapped,
         scale: f64,
     ) -> Option<MruTexture> {
@@ -455,7 +454,7 @@ impl Thumbnail {
         });
 
         let mut title_size = None;
-        let title_texture = self.title_texture(ctx.as_gles().renderer, mapped, scale);
+        let title_texture = self.title_texture(ctx.as_vulkan().renderer, mapped, scale);
         let title_texture = title_texture.map(|texture| {
             let mut size = texture.logical_size();
             size.w = f64::min(size.w, preview_geo.size.w);
@@ -488,14 +487,8 @@ impl Thumbnail {
                 Kind::Unspecified,
             );
 
-            let ctx = ctx.as_gles();
-            if let Some(program) = GradientFadeTextureRenderElement::shader(ctx.renderer) {
-                let elem = GradientFadeTextureRenderElement::new(texture, program);
-                push(WindowMruUiRenderElement::GradientFadeElem(elem));
-            } else {
-                let elem = PrimaryGpuTextureRenderElement(texture);
-                push(WindowMruUiRenderElement::TextureElement(elem));
-            }
+            let elem = GradientFadeTextureRenderElement::new(texture);
+            push(WindowMruUiRenderElement::GradientFadeElem(elem));
         }
 
         let is_urgent = mapped.is_urgent();
@@ -1135,7 +1128,7 @@ impl WindowMruUi {
         // During the closing fade, use an offscreen to avoid transparent compositing artifacts.
         let mut pushed_offscreen = false;
         if *output == inner.output && alpha < 1. {
-            let mut ctx = ctx.as_gles();
+            let mut ctx = ctx.as_vulkan();
 
             let mut elems = Vec::new();
             inner.render(niri, ctx.r(), &mut |elem| elems.push(elem));
@@ -1562,13 +1555,13 @@ impl Inner {
         let panel_texture =
             self.scope_panel
                 .borrow_mut()
-                .get(ctx.as_gles().renderer, scale, self.wmru.scope);
+                .get(ctx.as_vulkan().renderer, scale, self.wmru.scope);
         if let Some(texture) = panel_texture {
             let padding = round_logical_in_physical(scale, f64::from(PANEL_PADDING));
 
             let size = texture.logical_size();
             let location = Point::new((output_size.w - size.w) / 2., padding * 2.);
-            let elem = PrimaryGpuTextureRenderElement(TextureRenderElement::from_texture_buffer(
+            let elem = (TextureRenderElement::from_texture_buffer(
                 texture.clone(),
                 location,
                 1.,
@@ -1632,7 +1625,7 @@ impl Inner {
 }
 
 impl TitleTexture {
-    fn get(&mut self, renderer: &mut GlesRenderer, title: &str, scale: f64) -> Option<MruTexture> {
+    fn get(&mut self, renderer: &mut VulkanRenderer, title: &str, scale: f64) -> Option<MruTexture> {
         if self.title != title || self.scale != scale {
             self.texture = None;
             self.title = title.to_owned();
@@ -1654,7 +1647,7 @@ impl TitleTexture {
 }
 
 fn generate_title_texture(
-    renderer: &mut GlesRenderer,
+    renderer: &mut VulkanRenderer,
     title: &str,
     scale: f64,
 ) -> anyhow::Result<MruTexture> {
@@ -1704,7 +1697,7 @@ fn generate_title_texture(
 impl ScopePanel {
     fn get(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         scale: f64,
         scope: MruScope,
     ) -> Option<MruTexture> {
@@ -1721,7 +1714,7 @@ impl ScopePanel {
 }
 
 fn generate_scope_panels(
-    renderer: &mut GlesRenderer,
+    renderer: &mut VulkanRenderer,
     scale: f64,
 ) -> anyhow::Result<[MruTexture; 3]> {
     fn make_panel_text(idx: usize) -> String {
@@ -1761,7 +1754,7 @@ fn generate_scope_panels(
     ])
 }
 
-fn render_panel(renderer: &mut GlesRenderer, scale: f64, text: &str) -> anyhow::Result<MruTexture> {
+fn render_panel(renderer: &mut VulkanRenderer, scale: f64, text: &str) -> anyhow::Result<MruTexture> {
     let _span = tracy_client::span!("mru::render_panel");
 
     let mut font = FontDescription::from_string(FONT);

@@ -32,7 +32,7 @@ use smithay::backend::renderer::element::{
     default_primary_scanout_output_compare, Element, Id, Kind, PrimaryScanoutOutput, RenderElement,
     RenderElementStates,
 };
-use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::renderer::vulkan::VulkanRenderer;
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::Color32F;
 use smithay::desktop::utils::{
@@ -117,7 +117,7 @@ use wayland_server::protocol::wl_output::WlOutput;
 use crate::a11y::A11y;
 use crate::animation::Clock;
 use crate::backend::tty::SurfaceDmabufFeedback;
-use crate::backend::{Backend, Headless, RenderResult, Tty, Winit};
+use crate::backend::{Backend, RenderResult, Tty};
 use crate::cursor::{CursorManager, CursorTextureCache, RenderCursor, XCursor};
 #[cfg(feature = "dbus")]
 use crate::dbus::freedesktop_locale1::Locale1ToNiri;
@@ -154,7 +154,6 @@ use crate::protocols::screencopy::{Screencopy, ScreencopyBuffer, ScreencopyManag
 use crate::protocols::virtual_pointer::VirtualPointerManagerState;
 use crate::render_helpers::blur::BlurOptions;
 use crate::render_helpers::debug::push_opaque_regions;
-use crate::render_helpers::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use crate::render_helpers::renderer::NiriRenderer;
 use crate::render_helpers::solid_color::{SolidColorBuffer, SolidColorRenderElement};
 use crate::render_helpers::surface::push_elements_from_surface_tree;
@@ -707,7 +706,6 @@ impl State {
         event_loop: LoopHandle<'static, State>,
         stop_signal: LoopSignal,
         display: Display<State>,
-        headless: bool,
         create_wayland_socket: bool,
         is_session_instance: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -715,21 +713,9 @@ impl State {
 
         let config = Rc::new(RefCell::new(config));
 
-        let has_display = env::var_os("WAYLAND_DISPLAY").is_some()
-            || env::var_os("WAYLAND_SOCKET").is_some()
-            || env::var_os("DISPLAY").is_some();
-
-        let mut backend = if headless {
-            let headless = Headless::new();
-            Backend::Headless(headless)
-        } else if has_display {
-            let winit = Winit::new(config.clone(), event_loop.clone())?;
-            Backend::Winit(winit)
-        } else {
-            let tty = Tty::new(config.clone(), event_loop.clone())
-                .context("error initializing the TTY backend")?;
-            Backend::Tty(tty)
-        };
+        let tty = Tty::new(config.clone(), event_loop.clone())
+            .context("error initializing the TTY backend")?;
+        let mut backend = Backend::Tty(tty);
 
         let mut niri = Niri::new(
             config.clone(),
@@ -1745,14 +1731,10 @@ impl State {
                 });
             let scale = closest_representable_scale(scale.clamp(0.1, 10.));
 
-            let mut transform = panel_orientation(output)
+            let transform = panel_orientation(output)
                 + config
                     .map(|c| ipc_transform_to_smithay(c.transform))
                     .unwrap_or(Transform::Normal);
-            // FIXME: fix winit damage on other transforms.
-            if name.connector == "winit" {
-                transform = Transform::Flipped180;
-            }
 
             if output.current_scale().fractional_scale() != scale
                 || output.current_transform() != transform
@@ -2832,7 +2814,7 @@ impl Niri {
         });
         let scale = closest_representable_scale(scale.clamp(0.1, 10.));
 
-        let mut transform = panel_orientation(&output)
+        let transform = panel_orientation(&output)
             + c.map(|c| ipc_transform_to_smithay(c.transform))
                 .unwrap_or(Transform::Normal);
 
@@ -2842,10 +2824,6 @@ impl Niri {
             .to_array_unpremul();
         backdrop_color[3] = 1.;
 
-        // FIXME: fix winit damage on other transforms.
-        if name.connector == "winit" {
-            transform = Transform::Flipped180;
-        }
 
         let mut layout_config = c.and_then(|c| c.layout.clone());
         // Support the deprecated non-layout background-color key.
@@ -4192,7 +4170,7 @@ impl Niri {
             }
         }
 
-        self.fill_xray_elements(ctx.as_gles(), output);
+        self.fill_xray_elements(ctx.as_vulkan(), output);
 
         // Reborrow to shorten lifetime to be able to put in xray.
         let mut ctx = ctx.r();
@@ -4481,7 +4459,7 @@ impl Niri {
         push(backdrop);
     }
 
-    pub fn fill_xray_elements(&self, mut ctx: RenderCtx<GlesRenderer>, output: &Output) {
+    pub fn fill_xray_elements(&self, mut ctx: RenderCtx<VulkanRenderer>, output: &Output) {
         let _span = tracy_client::span!("Niri::fill_xray_elements");
 
         // Make sure the xrayed elements themselves cannot use xray by mistake.
@@ -5303,7 +5281,7 @@ impl Niri {
 
     pub fn render_for_screencopy_with_damage(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         output: &Output,
     ) {
         let _span = tracy_client::span!("Niri::render_for_screencopy_with_damage");
@@ -5378,7 +5356,7 @@ impl Niri {
 
     pub fn render_for_screencopy_without_damage(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         manager: &ZwlrScreencopyManagerV1,
         screencopy: Screencopy,
     ) -> anyhow::Result<()> {
@@ -5460,9 +5438,9 @@ impl Niri {
 
     #[allow(clippy::type_complexity)]
     fn render_for_screencopy_internal(
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         damage_tracker: &mut OutputDamageTracker,
-        elements: &[impl RenderElement<GlesRenderer>],
+        elements: &[impl RenderElement<VulkanRenderer>],
         states: RenderElementStates,
         screencopy: &Screencopy,
     ) -> anyhow::Result<Option<SyncPoint>> {
@@ -5503,7 +5481,7 @@ impl Niri {
 
     pub fn capture_screenshots<'a>(
         &'a self,
-        renderer: &'a mut GlesRenderer,
+        renderer: &'a mut VulkanRenderer,
     ) -> impl Iterator<Item = (Output, [OutputScreenshot; 3])> + 'a {
         self.global_space.outputs().cloned().filter_map(|output| {
             let size = output.current_mode().unwrap().size;
@@ -5584,7 +5562,7 @@ impl Niri {
 
     pub fn screenshot(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         output: &Output,
         write_to_disk: bool,
         include_pointer: bool,
@@ -5621,7 +5599,7 @@ impl Niri {
 
     pub fn screenshot_window(
         &self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         output: &Output,
         mapped: &Mapped,
         write_to_disk: bool,
@@ -5638,7 +5616,7 @@ impl Niri {
                 mapped.rules().opacity.unwrap_or(1.).clamp(0., 1.)
             };
 
-        let mut elements: Vec<WindowScreenshotRenderElement<GlesRenderer>> = Vec::new();
+        let mut elements: Vec<WindowScreenshotRenderElement<VulkanRenderer>> = Vec::new();
 
         // Add pointer if requested and it's over this window.
         if show_pointer {
@@ -5797,7 +5775,7 @@ impl Niri {
     #[cfg(feature = "dbus")]
     pub fn screenshot_all_outputs(
         &mut self,
-        renderer: &mut GlesRenderer,
+        renderer: &mut VulkanRenderer,
         include_pointer: bool,
         on_done: impl FnOnce(PathBuf) + Send + 'static,
     ) -> anyhow::Result<()> {
@@ -6278,7 +6256,7 @@ impl Niri {
         }
     }
 
-    pub fn do_screen_transition(&mut self, renderer: &mut GlesRenderer, delay_ms: Option<u16>) {
+    pub fn do_screen_transition(&mut self, renderer: &mut VulkanRenderer, delay_ms: Option<u16>) {
         let _span = tracy_client::span!("Niri::do_screen_transition");
 
         self.update_render_elements(None);
@@ -6570,7 +6548,7 @@ niri_render_elements! {
         ScreenshotUi = ScreenshotUiRenderElement,
         WindowMruUi = WindowMruUiRenderElement<R>,
         ExitConfirmDialog = ExitConfirmDialogRenderElement,
-        Texture = PrimaryGpuTextureRenderElement,
+        Texture = TextureRenderElement<VulkanTexture>,
         // Used for the CPU-rendered panels.
         RelocatedMemoryBuffer = RelocateRenderElement<MemoryRenderBufferRenderElement<R>>,
     }

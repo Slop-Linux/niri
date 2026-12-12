@@ -4,7 +4,7 @@ use anyhow::{ensure, Context as _};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::{Id, RenderElementStates};
-use smithay::backend::renderer::gles::{GlesFrame, GlesRenderer, GlesTexture};
+use smithay::backend::renderer::vulkan::{VulkanFrame, VulkanRenderer, VulkanTexture};
 use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{
     Bind as _, Color32F, ContextId, FrameContext as _, Offscreen as _, Renderer as _, Texture,
@@ -42,18 +42,18 @@ enum Elements {
     /// Contents remain unchanged.
     Unchanged(
         // Storage to avoid reallocating it every time.
-        Vec<OutputRenderElements<GlesRenderer>>,
+        Vec<OutputRenderElements<VulkanRenderer>>,
     ),
     /// New contents, need to check damage and render.
-    New(Vec<OutputRenderElements<GlesRenderer>>),
+    New(Vec<OutputRenderElements<VulkanRenderer>>),
 }
 
 #[derive(Debug)]
 struct Offscreen {
     /// The texture with the offscreen contents.
-    texture: GlesTexture,
+    texture: VulkanTexture,
     /// Id of the renderer context that the texture comes from.
-    renderer_context_id: ContextId<GlesTexture>,
+    renderer_context_id: ContextId<VulkanTexture>,
     /// Scale of the texture.
     scale: Scale<f64>,
     /// Damage tracker for drawing to the texture.
@@ -63,7 +63,7 @@ struct Offscreen {
     /// Rendered blurred version of the texture.
     ///
     /// When texture needs to be reblurred, this field must be reset to `None`.
-    blurred: Option<GlesTexture>,
+    blurred: Option<VulkanTexture>,
 }
 
 impl Default for Elements {
@@ -126,7 +126,7 @@ impl EffectBuffer {
         }
     }
 
-    pub fn elements(&mut self) -> &mut Vec<OutputRenderElements<GlesRenderer>> {
+    pub fn elements(&mut self) -> &mut Vec<OutputRenderElements<VulkanRenderer>> {
         // Assume we're going to insert new elements, switch to New.
         match mem::take(&mut self.elements) {
             Elements::Unchanged(elements) | Elements::New(elements) => {
@@ -139,7 +139,7 @@ impl EffectBuffer {
         elements
     }
 
-    pub fn prepare(&mut self, renderer: &mut GlesRenderer, blur: bool) -> bool {
+    pub fn prepare(&mut self, renderer: &mut VulkanRenderer, blur: bool) -> bool {
         if let Err(err) = self.prepare_offscreen(renderer) {
             warn!("error preparing offscreen: {err:?}");
             return false;
@@ -155,7 +155,7 @@ impl EffectBuffer {
         true
     }
 
-    fn prepare_offscreen(&mut self, renderer: &mut GlesRenderer) -> anyhow::Result<()> {
+    fn prepare_offscreen(&mut self, renderer: &mut VulkanRenderer) -> anyhow::Result<()> {
         let _span = tracy_client::span!("EffectBuffer::prepare_offscreen");
 
         // Check if we need to create or recreate the texture.
@@ -196,7 +196,7 @@ impl EffectBuffer {
             let span = tracy_client::span!("creating effect offscreen texture");
             span.emit_text(reason);
 
-            let texture: GlesTexture = renderer
+            let texture: VulkanTexture = renderer
                 .create_buffer(Fourcc::Abgr8888, self.size)
                 .context("error creating texture")?;
 
@@ -262,7 +262,7 @@ impl EffectBuffer {
         Ok(())
     }
 
-    fn prepare_blur(&mut self, renderer: &mut GlesRenderer) -> anyhow::Result<()> {
+    fn prepare_blur(&mut self, renderer: &mut VulkanRenderer) -> anyhow::Result<()> {
         let offscreen = self.offscreen.as_mut().context("missing offscreen")?;
         if offscreen.blurred.is_some() {
             // Already rendered.
@@ -301,7 +301,7 @@ impl EffectBuffer {
         Ok(())
     }
 
-    pub fn render(&mut self, frame: &mut GlesFrame, blur: bool) -> anyhow::Result<GlesTexture> {
+    pub fn render(&mut self, frame: &mut VulkanFrame, blur: bool) -> anyhow::Result<VulkanTexture> {
         let offscreen = self.offscreen.as_mut().context("offscreen is missing")?;
 
         if !blur {

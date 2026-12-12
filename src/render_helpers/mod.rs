@@ -7,8 +7,8 @@ use smithay::backend::allocator::{Buffer, Fourcc};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::{Element, Kind, RenderElement, RenderElementStates};
-use smithay::backend::renderer::gles::{
-    GlesError, GlesMapping, GlesRenderer, GlesTarget, GlesTexture,
+use smithay::backend::renderer::vulkan::{
+    VulkanError, VulkanMapping, VulkanRenderer, VulkanTarget, VulkanTexture,
 };
 use smithay::backend::renderer::sync::SyncPoint;
 use smithay::backend::renderer::{
@@ -21,9 +21,8 @@ use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform
 use smithay::wayland::shm;
 use solid_color::{SolidColorBuffer, SolidColorRenderElement};
 
-use self::primary_gpu_texture::PrimaryGpuTextureRenderElement;
 use self::texture::{TextureBuffer, TextureRenderElement};
-use crate::render_helpers::renderer::AsGlesRenderer;
+use crate::render_helpers::renderer::AsVulkanRenderer;
 use crate::render_helpers::xray::Xray;
 
 pub mod background_effect;
@@ -37,11 +36,9 @@ pub mod framebuffer_effect;
 pub mod gradient_fade_texture;
 pub mod memory;
 pub mod offscreen;
-pub mod primary_gpu_texture;
 pub mod render_elements;
 pub mod renderer;
 pub mod resize;
-pub mod resources;
 pub mod shader_element;
 pub mod shaders;
 pub mod shadow;
@@ -49,6 +46,7 @@ pub mod snapshot;
 pub mod solid_color;
 pub mod surface;
 pub mod texture;
+pub mod vk;
 pub mod xray;
 
 /// A rendering context.
@@ -72,10 +70,10 @@ impl<'a, R> RenderCtx<'a, R> {
     }
 }
 
-impl<'a, R: AsGlesRenderer> RenderCtx<'a, R> {
-    pub fn as_gles<'b>(&'b mut self) -> RenderCtx<'b, GlesRenderer> {
+impl<'a, R: AsVulkanRenderer> RenderCtx<'a, R> {
+    pub fn as_gles<'b>(&'b mut self) -> RenderCtx<'b, VulkanRenderer> {
         RenderCtx {
-            renderer: self.renderer.as_gles_renderer(),
+            renderer: self.renderer.as_vulkan_renderer(),
             target: self.target,
             xray: self.xray,
         }
@@ -126,8 +124,8 @@ impl RenderTarget {
     }
 }
 
-impl ToRenderElement for BakedBuffer<TextureBuffer<GlesTexture>> {
-    type RenderElement = PrimaryGpuTextureRenderElement;
+impl ToRenderElement for BakedBuffer<TextureBuffer<VulkanTexture>> {
+    type RenderElement = TextureRenderElement<VulkanTexture>;
 
     fn to_render_element(
         &self,
@@ -144,7 +142,7 @@ impl ToRenderElement for BakedBuffer<TextureBuffer<GlesTexture>> {
             self.dst.map(|dst| dst.to_f64()),
             kind,
         );
-        PrimaryGpuTextureRenderElement(elem)
+        (elem)
     }
 }
 
@@ -173,29 +171,29 @@ pub fn encompassing_geo(
 }
 
 pub fn create_texture(
-    renderer: &mut GlesRenderer,
+    renderer: &mut VulkanRenderer,
     size: Size<i32, Physical>,
     fourcc: Fourcc,
-) -> Result<GlesTexture, GlesError> {
+) -> Result<VulkanTexture, VulkanError> {
     let buffer_size = size.to_logical(1).to_buffer(1, Transform::Normal);
     renderer.create_buffer(fourcc, buffer_size)
 }
 
 pub fn copy_framebuffer(
-    renderer: &mut GlesRenderer,
-    target: &GlesTarget,
+    renderer: &mut VulkanRenderer,
+    target: &VulkanTarget,
     fourcc: Fourcc,
-) -> Result<GlesMapping, GlesError> {
+) -> Result<VulkanMapping, VulkanError> {
     renderer.copy_framebuffer(target, Rectangle::from_size(target.size()), fourcc)
 }
 
 pub fn render_to_encompassing_texture(
-    renderer: &mut GlesRenderer,
+    renderer: &mut VulkanRenderer,
     scale: Scale<f64>,
     transform: Transform,
     fourcc: Fourcc,
-    elements: &[impl RenderElement<GlesRenderer>],
-) -> anyhow::Result<(GlesTexture, SyncPoint, Rectangle<i32, Physical>)> {
+    elements: &[impl RenderElement<VulkanRenderer>],
+) -> anyhow::Result<(VulkanTexture, SyncPoint, Rectangle<i32, Physical>)> {
     let geo = encompassing_geo(scale, elements.iter());
     let elements = elements.iter().rev().map(|ele| {
         RelocateRenderElement::from_element(ele, geo.loc.upscale(-1), Relocate::Relative)
@@ -208,13 +206,13 @@ pub fn render_to_encompassing_texture(
 }
 
 pub fn render_to_texture(
-    renderer: &mut GlesRenderer,
+    renderer: &mut VulkanRenderer,
     size: Size<i32, Physical>,
     scale: Scale<f64>,
     transform: Transform,
     fourcc: Fourcc,
-    elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
-) -> anyhow::Result<(GlesTexture, SyncPoint)> {
+    elements: impl Iterator<Item = impl RenderElement<VulkanRenderer>>,
+) -> anyhow::Result<(VulkanTexture, SyncPoint)> {
     let _span = tracy_client::span!();
 
     let mut texture = create_texture(renderer, size, fourcc).context("error creating texture")?;
@@ -231,13 +229,13 @@ pub fn render_to_texture(
 }
 
 pub fn render_and_download(
-    renderer: &mut GlesRenderer,
+    renderer: &mut VulkanRenderer,
     size: Size<i32, Physical>,
     scale: Scale<f64>,
     transform: Transform,
     fourcc: Fourcc,
-    elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
-) -> anyhow::Result<GlesMapping> {
+    elements: impl Iterator<Item = impl RenderElement<VulkanRenderer>>,
+) -> anyhow::Result<VulkanMapping> {
     let _span = tracy_client::span!();
 
     let mut texture = create_texture(renderer, size, fourcc).context("error creating texture")?;
@@ -252,12 +250,12 @@ pub fn render_and_download(
 }
 
 pub fn render_to_vec(
-    renderer: &mut GlesRenderer,
+    renderer: &mut VulkanRenderer,
     size: Size<i32, Physical>,
     scale: Scale<f64>,
     transform: Transform,
     fourcc: Fourcc,
-    elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
+    elements: impl Iterator<Item = impl RenderElement<VulkanRenderer>>,
 ) -> anyhow::Result<Vec<u8>> {
     let _span = tracy_client::span!();
 
@@ -270,10 +268,10 @@ pub fn render_to_vec(
 }
 
 pub fn render_to_dmabuf(
-    renderer: &mut GlesRenderer,
+    renderer: &mut VulkanRenderer,
     damage_tracker: &mut OutputDamageTracker,
     mut dmabuf: Dmabuf,
-    elements: &[impl RenderElement<GlesRenderer>],
+    elements: &[impl RenderElement<VulkanRenderer>],
     states: RenderElementStates,
 ) -> anyhow::Result<SyncPoint> {
     let _span = tracy_client::span!();
@@ -298,10 +296,10 @@ pub fn render_to_dmabuf(
 }
 
 pub fn render_to_shm(
-    renderer: &mut GlesRenderer,
+    renderer: &mut VulkanRenderer,
     damage_tracker: &mut OutputDamageTracker,
     buffer: &WlBuffer,
-    elements: &[impl RenderElement<GlesRenderer>],
+    elements: &[impl RenderElement<VulkanRenderer>],
     states: RenderElementStates,
 ) -> anyhow::Result<()> {
     let _span = tracy_client::span!();
@@ -352,7 +350,7 @@ pub fn render_to_shm(
     .context("expected shm buffer, but didn't get one")?
 }
 
-pub fn clear_dmabuf(renderer: &mut GlesRenderer, mut dmabuf: Dmabuf) -> anyhow::Result<SyncPoint> {
+pub fn clear_dmabuf(renderer: &mut VulkanRenderer, mut dmabuf: Dmabuf) -> anyhow::Result<SyncPoint> {
     let size = dmabuf.size();
     let size = size.to_logical(1, Transform::Normal).to_physical(1);
     let mut target = renderer.bind(&mut dmabuf).context("error binding dmabuf")?;
@@ -366,12 +364,12 @@ pub fn clear_dmabuf(renderer: &mut GlesRenderer, mut dmabuf: Dmabuf) -> anyhow::
 }
 
 fn render_elements(
-    renderer: &mut GlesRenderer,
-    target: &mut GlesTarget,
+    renderer: &mut VulkanRenderer,
+    target: &mut VulkanTarget,
     size: Size<i32, Physical>,
     scale: Scale<f64>,
     transform: Transform,
-    elements: impl Iterator<Item = impl RenderElement<GlesRenderer>>,
+    elements: impl Iterator<Item = impl RenderElement<VulkanRenderer>>,
 ) -> anyhow::Result<SyncPoint> {
     let transform = transform.invert();
     let output_rect = Rectangle::from_size(transform.transform_size(size));
