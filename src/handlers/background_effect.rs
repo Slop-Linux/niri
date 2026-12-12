@@ -19,8 +19,9 @@ struct CachedBlurRegionUserData(Mutex<CachedBlurRegionInner>);
 
 #[derive(Default)]
 struct CachedBlurRegionInner {
-    /// Whether a region change is pending to be committed.
-    pending_dirty: bool,
+    /// Region of the last applied commit. Commits can queue behind blockers (fifo, fences), so
+    /// each applied commit compares its region against this rather than a request-time flag.
+    applied: Option<RegionAttributes>,
     /// Whether the region must be recomputed.
     dirty: bool,
     /// Whether the post-commit hook has been registered for this surface.
@@ -72,13 +73,12 @@ fn recompute_blur_region(states: &SurfaceData, inner: &mut CachedBlurRegionInner
     inner.rects = None;
 }
 
-fn mark_blur_region_pending_dirty(wl_surface: &WlSurface) {
+fn register_blur_region_hook(wl_surface: &WlSurface) {
     let register_hook = with_states(wl_surface, |states| {
         let cache = states
             .data_map
             .get_or_insert_threadsafe(CachedBlurRegionUserData::default);
         let mut guard = cache.0.lock().unwrap();
-        guard.pending_dirty = true;
 
         if guard.hook_registered {
             false
@@ -92,9 +92,18 @@ fn mark_blur_region_pending_dirty(wl_surface: &WlSurface) {
         add_post_commit_hook::<State, _>(wl_surface, |_state, _dh, surface| {
             with_states(surface, |states| {
                 if let Some(cache) = states.data_map.get::<CachedBlurRegionUserData>() {
+                    let current = states
+                        .cached_state
+                        .has::<BackgroundEffectSurfaceCachedState>()
+                        .then(|| {
+                            let mut cached =
+                                states.cached_state.get::<BackgroundEffectSurfaceCachedState>();
+                            cached.current().blur_region.clone()
+                        })
+                        .flatten();
                     let mut guard = cache.0.lock().unwrap();
-                    if guard.pending_dirty {
-                        guard.pending_dirty = false;
+                    if guard.applied != current {
+                        guard.applied = current;
                         guard.dirty = true;
 
                         crate::render_helpers::background_effect::damage_surface(states);
@@ -113,11 +122,11 @@ impl ExtBackgroundEffectHandler for State {
     }
 
     fn set_blur_region(&mut self, wl_surface: WlSurface, _region: RegionAttributes) {
-        mark_blur_region_pending_dirty(&wl_surface);
+        register_blur_region_hook(&wl_surface);
     }
 
     fn unset_blur_region(&mut self, wl_surface: WlSurface) {
-        mark_blur_region_pending_dirty(&wl_surface);
+        register_blur_region_hook(&wl_surface);
     }
 }
 delegate_background_effect!(State);
