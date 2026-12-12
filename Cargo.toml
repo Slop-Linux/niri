@@ -25,11 +25,13 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tracy-client = { version = "0.18.4", default-features = false }
 
 [workspace.dependencies.smithay]
-path = "../smithay"
+git = "https://github.com/Slop-Linux/smithay.git"
+branch = "m4/vulkan"
 default-features = false
 
 [workspace.dependencies.smithay-drm-extras]
-path = "../smithay/smithay-drm-extras"
+git = "https://github.com/Slop-Linux/smithay.git"
+branch = "m4/vulkan"
 
 [package]
 name = "niri"
