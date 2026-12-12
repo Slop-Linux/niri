@@ -64,13 +64,13 @@ impl ScreenTransition {
             RenderTarget::ScreenCapture => 2,
         };
 
-        (TextureRenderElement::from_texture_buffer(
+        TextureRenderElement::from_texture_buffer(
             self.from_texture[idx].clone(),
             (0., 0.),
             alpha,
             None,
             None,
             Kind::Unspecified,
-        ))
+        ) 
     }
 }

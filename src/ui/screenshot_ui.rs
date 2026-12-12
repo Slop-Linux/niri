@@ -656,14 +656,14 @@ impl ScreenshotUi {
                 .to_f64()
                 .to_logical(scale);
 
-            let elem = (TextureRenderElement::from_texture_buffer(
+            let elem = TextureRenderElement::from_texture_buffer(
                 buffer.clone(),
                 location,
                 alpha * progress,
                 None,
                 None,
                 Kind::Unspecified,
-            ));
+            ) ;
             push(elem.into());
         }
 
@@ -718,7 +718,7 @@ impl ScreenshotUi {
         let mut tex_rect = None;
         if *show_pointer {
             if let Some(pointer) = screenshot.pointer.clone() {
-                let scale = pointer.0.buffer().texture_scale();
+                let scale = pointer.buffer().texture_scale();
                 let offset = rect.loc.upscale(-1);
 
                 let mut elements = ArrayVec::<_, 2>::new();
@@ -1027,7 +1027,7 @@ impl OutputScreenshot {
         texture: VulkanTexture,
         pointer: Option<(VulkanTexture, Rectangle<i32, Physical>)>,
     ) -> Self {
-        let buffer = (TextureRenderElement::from_texture_buffer(
+        let buffer = TextureRenderElement::from_texture_buffer(
             TextureBuffer::from_texture(
                 renderer,
                 texture.clone(),
@@ -1040,10 +1040,10 @@ impl OutputScreenshot {
             None,
             None,
             Kind::Unspecified,
-        ));
+        ) ;
 
         let pointer = pointer.map(|(texture, geo)| {
-            (TextureRenderElement::from_texture_buffer(
+            TextureRenderElement::from_texture_buffer(
                 TextureBuffer::from_texture(
                     renderer,
                     texture,
@@ -1056,7 +1056,7 @@ impl OutputScreenshot {
                 None,
                 None,
                 Kind::Unspecified,
-            ))
+            ) 
         });
 
         Self {

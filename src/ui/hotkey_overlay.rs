@@ -121,7 +121,7 @@ impl HotkeyOverlay {
             Kind::Unspecified,
         );
 
-        Some((elem))
+        Some(elem )
     }
 
     pub fn a11y_text(&self) -> String {

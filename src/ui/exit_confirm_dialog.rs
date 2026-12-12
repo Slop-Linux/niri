@@ -7,6 +7,7 @@ use niri_config::Config;
 use ordered_float::NotNan;
 use pangocairo::cairo::{self, ImageSurface};
 use pangocairo::pango::{Alignment, FontDescription};
+use smithay::backend::renderer::vulkan::VulkanTexture;
 use smithay::backend::renderer::element::utils::RescaleRenderElement;
 use smithay::backend::renderer::element::Kind;
 use smithay::output::Output;
@@ -194,7 +195,7 @@ impl ExitConfirmDialog {
             None,
             Kind::Unspecified,
         );
-        let elem = (elem);
+        let elem = elem ;
         let elem = RescaleRenderElement::from_element(
             elem,
             (location + size.downscale(2.)).to_physical_precise_round(scale),

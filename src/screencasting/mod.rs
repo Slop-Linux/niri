@@ -96,7 +96,7 @@ impl State {
         let mut render_formats = self
             .backend
             .with_primary_renderer(|renderer| {
-                renderer.egl_context().dmabuf_render_formats().clone()
+                smithay::backend::renderer::Bind::<smithay::backend::allocator::dmabuf::Dmabuf>::supported_formats(renderer).unwrap_or_default()
             })
             .unwrap_or_default();
 

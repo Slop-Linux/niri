@@ -7,7 +7,7 @@ use smithay::backend::renderer::Texture as _;
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Rectangle, Scale, Size, Transform};
 
-use super::renderer::{AsVulkanRenderer as _, NiriRenderer};
+use super::renderer::NiriRenderer;
 use super::shader_element::ShaderRenderElement;
 use super::shaders::{ProgramType, Shaders};
 use super::vk::{rows, NiriQuad, KIND_RESIZE};

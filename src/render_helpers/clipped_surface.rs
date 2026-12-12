@@ -1,23 +1,17 @@
-use glam::{Mat3, Vec2};
 use niri_config::CornerRadius;
-use smithay::backend::renderer::buffer_y_inverted;
 use smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement;
 use smithay::backend::renderer::element::{Element, Id, Kind, RenderElement, UnderlyingStorage};
-use smithay::backend::renderer::vulkan::{
-    VulkanError, VulkanFrame, VulkanRenderer, GlesTexProgram, Uniform,
-};
+use smithay::backend::renderer::vulkan::{RoundedClip, VulkanError, VulkanFrame, VulkanRenderer};
 use smithay::backend::renderer::utils::{CommitCounter, DamageSet, OpaqueRegions};
 use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use super::damage::ExtraDamage;
-use super::renderer::{AsVulkanFrame as _, NiriRenderer};
-use super::shaders::{mat3_uniform, Shaders};
+use super::renderer::NiriRenderer;
 
 #[derive(Debug)]
 pub struct ClippedSurfaceRenderElement<R: NiriRenderer> {
     inner: WaylandSurfaceRenderElement<R>,
-    program: GlesTexProgram,
     corner_radius: CornerRadius,
     geometry: Rectangle<f64, Logical>,
     scale: f32,
@@ -34,72 +28,38 @@ impl<R: NiriRenderer> ClippedSurfaceRenderElement<R> {
         elem: WaylandSurfaceRenderElement<R>,
         scale: Scale<f64>,
         geometry: Rectangle<f64, Logical>,
-        program: GlesTexProgram,
         corner_radius: CornerRadius,
     ) -> Self {
         Self {
             inner: elem,
-            program,
             corner_radius,
             geometry,
             scale: scale.x as f32,
         }
     }
 
-    fn compute_uniforms(&self) -> Vec<Uniform<'static>> {
+    /// The clip in drawing space, for the element drawn at `dst`.
+    fn clip(&self, dst: Rectangle<i32, Physical>) -> RoundedClip {
         let scale = Scale::from(f64::from(self.scale));
-        let elem_geo = self.inner.geometry(scale);
-
-        let elem_geo_loc = Vec2::new(elem_geo.loc.x as f32, elem_geo.loc.y as f32);
-        let elem_geo_size = Vec2::new(elem_geo.size.w as f32, elem_geo.size.h as f32);
-
-        let geo = self.geometry.to_physical_precise_round(scale);
-        let geo_loc = Vec2::new(geo.loc.x, geo.loc.y);
-        let geo_size = Vec2::new(geo.size.w, geo.size.h);
-
-        let buf_size = self.inner.buffer_size();
-        let buf_size = Vec2::new(buf_size.w as f32, buf_size.h as f32);
-
-        let view = self.inner.view();
-        let src_loc = Vec2::new(view.src.loc.x as f32, view.src.loc.y as f32);
-        let src_size = Vec2::new(view.src.size.w as f32, view.src.size.h as f32);
-
-        let transform = self.inner.transform();
-        // HACK: ??? for some reason flipped ones are fine.
-        let transform = match transform {
-            Transform::_90 => Transform::_270,
-            Transform::_270 => Transform::_90,
-            x => x,
-        };
-        let transform_matrix = Mat3::from_translation(Vec2::new(0.5, 0.5))
-            * Mat3::from_cols_array(transform.matrix().as_ref())
-            * Mat3::from_translation(-Vec2::new(0.5, 0.5));
-
-        let y_invert = if buffer_y_inverted(self.inner.buffer()).unwrap_or(false) {
-            Mat3::from_scale(Vec2::new(1., -1.))
-        } else {
-            Mat3::IDENTITY
-        };
-
-        let input_to_geo = transform_matrix * Mat3::from_scale(elem_geo_size / geo_size)
-            * Mat3::from_translation((elem_geo_loc - geo_loc) / elem_geo_size)
-            // Apply viewporter src.
-            * Mat3::from_scale(buf_size / src_size)
-            * Mat3::from_translation(-src_loc / buf_size)
-            * y_invert;
-
-        let geo_size = (self.geometry.size.w as f32, self.geometry.size.h as f32);
-
-        vec![
-            Uniform::new("niri_scale", self.scale),
-            Uniform::new("geo_size", geo_size),
-            Uniform::new("corner_radius", <[f32; 4]>::from(self.corner_radius)),
-            mat3_uniform("input_to_geo", input_to_geo),
-        ]
-    }
-
-    pub fn shader(renderer: &mut R) -> Option<&GlesTexProgram> {
-        Shaders::get(renderer).clipped_surface.as_ref()
+        let elem_geo = self.inner.geometry(scale).to_f64();
+        let geo = self.geometry.to_physical(scale);
+        // dst can be relocated and rescaled from the element's own geometry.
+        let s = dst.size.w as f64 / elem_geo.size.w;
+        let loc = dst.loc.to_f64() + (geo.loc - elem_geo.loc).upscale(s);
+        let size = geo.size.upscale(s);
+        let radius = self.scale as f64 * s;
+        RoundedClip {
+            rect: Rectangle::new(
+                (loc.x as f32, loc.y as f32).into(),
+                (size.w as f32, size.h as f32).into(),
+            ),
+            radii: [
+                (self.corner_radius.top_left as f64 * radius) as f32,
+                (self.corner_radius.top_right as f64 * radius) as f32,
+                (self.corner_radius.bottom_right as f64 * radius) as f32,
+                (self.corner_radius.bottom_left as f64 * radius) as f32,
+            ],
+        }
     }
 
     pub fn will_clip(
@@ -237,7 +197,7 @@ impl RenderElement<VulkanRenderer> for ClippedSurfaceRenderElement<VulkanRendere
         opaque_regions: &[Rectangle<i32, Physical>],
         cache: Option<&UserDataMap>,
     ) -> Result<(), VulkanError> {
-        frame.override_default_tex_program(self.program.clone(), self.compute_uniforms());
+        frame.set_clip(Some(self.clip(dst)));
         RenderElement::<VulkanRenderer>::draw(
             &self.inner,
             frame,
@@ -247,7 +207,7 @@ impl RenderElement<VulkanRenderer> for ClippedSurfaceRenderElement<VulkanRendere
             opaque_regions,
             cache,
         )?;
-        frame.clear_tex_program_override();
+        frame.set_clip(None);
         Ok(())
     }
 

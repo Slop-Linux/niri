@@ -4,9 +4,8 @@ use glam::{Mat3, Vec2};
 use niri_config::CornerRadius;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Element, Id, RenderElement};
-use smithay::backend::renderer::vulkan::{
-    ffi, VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture, Uniform,
-};
+use smithay::reexports::ash::vk::Filter;
+use smithay::backend::renderer::vulkan::{VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture};
 use smithay::backend::renderer::utils::CommitCounter;
 use smithay::backend::renderer::{Frame as _, FrameContext, Offscreen, Texture as _};
 use smithay::utils::user_data::UserDataMap;
@@ -14,8 +13,7 @@ use smithay::utils::{Buffer, Logical, Physical, Rectangle, Scale, Transform};
 
 use crate::render_helpers::background_effect::RenderParams;
 use crate::render_helpers::blur::{Blur, BlurOptions};
-use crate::render_helpers::renderer::AsVulkanFrame as _;
-use crate::render_helpers::shaders::{mat3_uniform, Shaders};
+use crate::render_helpers::vk::{self, rows, NiriQuad, FLAG_CLIP, FLAG_POSTPROCESS};
 use crate::utils::region::TransformedRegion;
 
 #[derive(Debug)]
@@ -96,7 +94,8 @@ impl FramebufferEffectElement {
         &self,
         crop: Rectangle<f64, Logical>,
         transform: Transform,
-    ) -> [Uniform<'static>; 7] {
+        quad: &mut NiriQuad,
+    ) {
         let offset = crop.loc - (self.clip_geo.loc - self.geometry.loc);
         let offset = Vec2::new(offset.x as f32, offset.y as f32);
         let crop_size = Vec2::new(crop.size.w as f32, crop.size.h as f32);
@@ -112,17 +111,14 @@ impl FramebufferEffectElement {
             * Mat3::from_translation(Vec2::new(-0.5, -0.5));
         let input_to_clip_geo = input_to_clip_geo * transform_mat;
 
-        let clip_geo_size = (self.clip_geo.size.w as f32, self.clip_geo.size.h as f32);
-
-        [
-            Uniform::new("niri_scale", self.scale),
-            Uniform::new("geo_size", clip_geo_size),
-            Uniform::new("corner_radius", <[f32; 4]>::from(self.corner_radius)),
-            mat3_uniform("input_to_geo", input_to_clip_geo),
-            Uniform::new("noise", self.noise),
-            Uniform::new("saturation", self.saturation),
-            Uniform::new("bg_color", [0f32, 0., 0., 0.]),
-        ]
+        quad.flags |= FLAG_CLIP | FLAG_POSTPROCESS;
+        quad.b = rows(input_to_clip_geo);
+        quad.params0[0] = self.clip_geo.size.w as f32;
+        quad.params0[1] = self.clip_geo.size.h as f32;
+        quad.params0[2] = self.scale;
+        quad.radius0 = <[f32; 4]>::from(self.corner_radius);
+        quad.params2 = [self.noise, self.saturation, 0., 0.];
+        quad.color1 = [0., 0., 0., 0.];
     }
 }
 
@@ -159,8 +155,7 @@ impl RenderElement<VulkanRenderer> for FramebufferEffectElement {
         cache: &UserDataMap,
     ) -> Result<(), VulkanError> {
         let _span = tracy_client::span!("FramebufferEffectElement::capture_framebuffer");
-        let location = gpu_span_location!("FramebufferEffectElement::capture_framebuffer");
-        frame.with_gpu_span(location, |frame| {
+        {
             let output_rect = Rectangle::from_size(frame.output_size());
             let transform = frame.transformation();
 
@@ -248,52 +243,15 @@ impl RenderElement<VulkanRenderer> for FramebufferEffectElement {
             drop(guard);
 
             // Blit the framebuffer contents.
-            frame.with_context(|gl| unsafe {
-                while gl.GetError() != ffi::NO_ERROR {}
-
-                let mut current_fbo = 0i32;
-                gl.GetIntegerv(ffi::DRAW_FRAMEBUFFER_BINDING, &mut current_fbo as *mut _);
-
-                // BlitFramebuffer is affected by the scissor test, we don't want that.
-                gl.Disable(ffi::SCISSOR_TEST);
-
-                let mut fbo = 0;
-                gl.GenFramebuffers(1, &mut fbo as *mut _);
-                gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, fbo);
-
-                gl.FramebufferTexture2D(
-                    ffi::DRAW_FRAMEBUFFER,
-                    ffi::COLOR_ATTACHMENT0,
-                    ffi::TEXTURE_2D,
-                    framebuffer.tex_id(),
-                    0,
-                );
-
-                gl.BlitFramebuffer(
-                    dst.loc.x,
-                    dst.loc.y,
-                    dst.loc.x + dst.size.w,
-                    dst.loc.y + dst.size.h,
-                    0,
-                    0,
-                    size.w,
-                    size.h,
-                    ffi::COLOR_BUFFER_BIT,
-                    ffi::LINEAR,
-                );
-
-                // Restore state set by VulkanFrame that we just modified.
-                gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, current_fbo as u32);
-                gl.Enable(ffi::SCISSOR_TEST);
-
-                gl.DeleteFramebuffers(1, &mut fbo as *mut _);
-
-                if gl.GetError() != ffi::NO_ERROR {
-                    Err(VulkanError::BlitError)
-                } else {
-                    Ok(())
-                }
-            })??;
+            let framebuffer = framebuffer.clone();
+            frame.blit(
+                None,
+                Rectangle::new((dst.loc.x, dst.loc.y).into(), (dst.size.w, dst.size.h).into()),
+                &framebuffer,
+                Rectangle::from_size(size),
+                Filter::LINEAR,
+            );
+            let framebuffer = &framebuffer;
 
             // If blur is off, use the unblurred texture.
             if self.blur_options.is_none() {
@@ -302,9 +260,7 @@ impl RenderElement<VulkanRenderer> for FramebufferEffectElement {
             }
 
             if let Some((blur, options)) = blur {
-                let mut guard = frame.renderer();
-                let renderer = guard.as_mut();
-                match blur.render(renderer, framebuffer, options) {
+                match blur.render(frame, framebuffer, options) {
                     Ok(blurred) => inner.intermediate = Some(blurred),
                     Err(err) => {
                         warn!("error rendering blur: {err:?}");
@@ -313,7 +269,7 @@ impl RenderElement<VulkanRenderer> for FramebufferEffectElement {
             }
 
             Ok(())
-        })
+        }
     }
 
     fn draw(
@@ -386,24 +342,18 @@ impl RenderElement<VulkanRenderer> for FramebufferEffectElement {
             clamped_dst.size.to_f64().upscale(dst_to_src).to_logical(1.),
         );
 
-        let program = Shaders::get_from_frame(frame).postprocess_and_clip.clone();
-        let uniforms = program
-            .is_some()
-            .then(|| self.compute_uniforms(crop, frame.transformation()));
-        let uniforms = uniforms.as_ref().map_or(&[][..], |x| &x[..]);
-
-        frame.render_texture_from_to(
+        let mut quad = vk::texture_quad(
             texture,
             Rectangle::from_size(texture.size().to_f64()),
             clamped_dst,
-            damage,
-            &[],
             // The intermediate texture has the same transform as the frame.
             frame.transformation().invert(),
             1.,
-            program.as_ref(),
-            uniforms,
-        )
+        );
+        self.compute_uniforms(crop, frame.transformation(), &mut quad);
+        let pipeline = vk::pipelines(frame.renderer_mut()).quad;
+        vk::draw(frame, pipeline, quad, clamped_dst, damage, &[texture]);
+        Ok(())
     }
 }
 

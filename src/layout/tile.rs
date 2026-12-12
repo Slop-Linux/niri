@@ -1168,24 +1168,13 @@ impl<W: LayoutElement> Tile<W> {
         if !pushed_resize {
             let geo = Rectangle::new(window_render_loc, window_size);
             let radius = radius.fit_to(window_size.w as f32, window_size.h as f32);
-
-            let clip_shader = ClippedSurfaceRenderElement::shader(ctx.renderer).cloned();
             let clip = |elem| match elem {
                 LayoutElementRenderElement::Wayland(elem) => {
                     // If we should clip to geometry, render a clipped window.
-                    if clip_to_geometry {
-                        if let Some(shader) = clip_shader.clone() {
-                            if ClippedSurfaceRenderElement::will_clip(&elem, scale, geo, radius) {
-                                return ClippedSurfaceRenderElement::new(
-                                    elem,
-                                    scale,
-                                    geo,
-                                    shader.clone(),
-                                    radius,
-                                )
-                                .into();
-                            }
-                        }
+                    if clip_to_geometry
+                        && ClippedSurfaceRenderElement::will_clip(&elem, scale, geo, radius)
+                    {
+                        return ClippedSurfaceRenderElement::new(elem, scale, geo, radius).into();
                     }
 
                     // Otherwise, render it normally.
@@ -1227,7 +1216,7 @@ impl<W: LayoutElement> Tile<W> {
                 }
             };
 
-            if clip_to_geometry && clip_shader.is_some() {
+            if clip_to_geometry {
                 let damage = self.rounded_corner_damage.render(geo);
                 push(damage.into());
             }

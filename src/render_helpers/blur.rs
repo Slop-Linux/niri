@@ -1,19 +1,18 @@
 use std::cmp::max;
 use std::iter::{once, zip};
-use std::rc::Rc;
 
 use anyhow::{ensure, Context as _};
 use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::vulkan::{ffi, link_program, VulkanError, VulkanRenderer, VulkanTexture};
-use smithay::backend::renderer::{ContextId, Renderer as _, Texture as _};
+use smithay::backend::renderer::vulkan::{VulkanError, VulkanFrame, VulkanRenderer, VulkanTexture};
+use smithay::backend::renderer::{Color32F, ContextId, Renderer as _, Texture as _};
 use smithay::utils::{Buffer, Size};
 
-use crate::render_helpers::shaders::Shaders;
+use super::vk::{self, NiriQuad, KIND_BLUR_DOWN, KIND_BLUR_UP};
 
+/// Dual Kawase blur.
 #[derive(Debug)]
 pub struct Blur {
-    program: BlurProgram,
-    /// Context ID of the renderer that created the program and the textures.
+    /// Context ID of the renderer that created the textures.
     renderer_context_id: ContextId<VulkanTexture>,
     /// Output texture followed by intermediate textures, large to small.
     ///
@@ -36,67 +35,9 @@ impl From<niri_config::Blur> for BlurOptions {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct BlurProgram(Rc<BlurProgramInner>);
-
-#[derive(Debug)]
-struct BlurProgramInner {
-    down: BlurProgramInternal,
-    up: BlurProgramInternal,
-}
-
-#[derive(Debug)]
-struct BlurProgramInternal {
-    program: ffi::types::GLuint,
-    uniform_tex: ffi::types::GLint,
-    uniform_half_pixel: ffi::types::GLint,
-    uniform_offset: ffi::types::GLint,
-    attrib_vert: ffi::types::GLint,
-}
-
-unsafe fn compile_program(gl: &ffi::Gles2, src: &str) -> Result<BlurProgramInternal, VulkanError> {
-    let program = unsafe { link_program(gl, include_str!("shaders/blur.vert"), src)? };
-
-    let vert = c"vert";
-    let tex = c"tex";
-    let half_pixel = c"half_pixel";
-    let offset = c"offset";
-
-    Ok(BlurProgramInternal {
-        program,
-        uniform_tex: gl.GetUniformLocation(program, tex.as_ptr()),
-        uniform_half_pixel: gl.GetUniformLocation(program, half_pixel.as_ptr()),
-        uniform_offset: gl.GetUniformLocation(program, offset.as_ptr()),
-        attrib_vert: gl.GetAttribLocation(program, vert.as_ptr()),
-    })
-}
-
-impl BlurProgram {
-    pub fn compile(renderer: &mut VulkanRenderer) -> anyhow::Result<Self> {
-        renderer
-            .with_context(move |gl| unsafe {
-                let down = compile_program(gl, include_str!("shaders/blur_down.frag"))
-                    .context("error compiling blur_down shader")?;
-                let up = compile_program(gl, include_str!("shaders/blur_up.frag"))
-                    .context("error compiling blur_up shader")?;
-                Ok(Self(Rc::new(BlurProgramInner { down, up })))
-            })
-            .context("error making GL context current")?
-    }
-
-    pub fn destroy(self, renderer: &mut VulkanRenderer) -> Result<(), VulkanError> {
-        renderer.with_context(move |gl| unsafe {
-            gl.DeleteProgram(self.0.down.program);
-            gl.DeleteProgram(self.0.up.program);
-        })
-    }
-}
-
 impl Blur {
     pub fn new(renderer: &mut VulkanRenderer) -> Option<Self> {
-        let program = Shaders::get(renderer).blur.clone()?;
         Some(Self {
-            program,
             renderer_context_id: renderer.context_id(),
             textures: Vec::new(),
         })
@@ -162,9 +103,11 @@ impl Blur {
         Ok(())
     }
 
+    /// Records the blur passes of `source` into `frame` and returns the blurred texture. The
+    /// frame draws into its own target again afterwards.
     pub fn render(
         &mut self,
-        renderer: &mut VulkanRenderer,
+        frame: &mut VulkanFrame<'_, '_>,
         source: &VulkanTexture,
         options: BlurOptions,
     ) -> anyhow::Result<VulkanTexture> {
@@ -172,7 +115,7 @@ impl Blur {
         trace!("rendering blur");
 
         ensure!(
-            renderer.context_id() == self.renderer_context_id,
+            frame.renderer_mut().context_id() == self.renderer_context_id,
             "wrong renderer"
         );
 
@@ -185,156 +128,51 @@ impl Blur {
             passes + 1,
             self.textures.len()
         );
-
-        let output = &mut self.textures[0];
         ensure!(
-            output.size() == size,
+            self.textures[0].size() == size,
             "wrong output texture size: expected {size:?}, got {:?}",
-            output.size()
+            self.textures[0].size()
         );
 
-        ensure!(
-            output.is_unique_reference(),
-            "output texture has a non-unique reference"
-        );
+        let pipeline = vk::pipelines(frame.renderer_mut()).quad;
+        let offset = options.offset as f32;
+        let pass = |frame: &mut VulkanFrame<'_, '_>,
+                        kind: u32,
+                        src: &VulkanTexture,
+                        dst: &VulkanTexture,
+                        half_pixel: [f32; 2]|
+         -> Result<(), VulkanError> {
+            let dst_size = dst.size();
+            frame.begin_offscreen(dst, Some(Color32F::TRANSPARENT))?;
+            let rect = [0., 0., dst_size.w as f32, dst_size.h as f32];
+            let quad = NiriQuad {
+                kind,
+                rect,
+                area: rect,
+                tex0: vk::texture_ref(src),
+                params1: [half_pixel[0], half_pixel[1], offset, 0.],
+                ..Default::default()
+            };
+            frame.draw_instance(pipeline, &quad, &[src]);
+            Ok(())
+        };
 
-        renderer.with_profiled_context(gpu_span_location!("Blur::render"), |gl| unsafe {
-            while gl.GetError() != ffi::NO_ERROR {}
+        // During downsampling, half_pixel is half of the destination pixel.
+        let src = once(source).chain(&self.textures[1..]);
+        for (src, dst) in zip(src, &self.textures[1..]) {
+            let s = dst.size();
+            pass(frame, KIND_BLUR_DOWN, src, dst, [0.5 / s.w as f32, 0.5 / s.h as f32])?;
+        }
 
-            gl.Disable(ffi::BLEND);
-            gl.Disable(ffi::SCISSOR_TEST);
+        // During upsampling, half_pixel is half of the source pixel.
+        let src = self.textures.iter().rev();
+        let dst = self.textures.iter().rev().skip(1);
+        for (src, dst) in zip(src, dst) {
+            let s = src.size();
+            pass(frame, KIND_BLUR_UP, src, dst, [0.5 / s.w as f32, 0.5 / s.h as f32])?;
+        }
 
-            gl.ActiveTexture(ffi::TEXTURE0);
-
-            let mut fbos = [0; 2];
-            gl.GenFramebuffers(fbos.len() as _, fbos.as_mut_ptr());
-            gl.BindFramebuffer(ffi::FRAMEBUFFER, fbos[0]);
-
-            let program = &self.program.0.down;
-            gl.UseProgram(program.program);
-            gl.Uniform1i(program.uniform_tex, 0);
-            gl.Uniform1f(program.uniform_offset, options.offset as f32);
-
-            let vertices: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
-            gl.EnableVertexAttribArray(program.attrib_vert as u32);
-            gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
-            gl.VertexAttribPointer(
-                program.attrib_vert as u32,
-                2,
-                ffi::FLOAT,
-                ffi::FALSE,
-                0,
-                vertices.as_ptr().cast(),
-            );
-
-            let src = once(source).chain(&self.textures[1..]);
-            let dst = &self.textures[1..];
-            for (src, dst) in zip(src, dst) {
-                let dst_size = dst.size();
-                let w = dst_size.w;
-                let h = dst_size.h;
-                gl.Viewport(0, 0, w, h);
-
-                // During downsampling, half_pixel is half of the destination pixel.
-                gl.Uniform2f(program.uniform_half_pixel, 0.5 / w as f32, 0.5 / h as f32);
-
-                let src = src.tex_id();
-                let dst = dst.tex_id();
-
-                trace!("drawing down {src} to {dst}");
-                gl.FramebufferTexture2D(
-                    ffi::FRAMEBUFFER,
-                    ffi::COLOR_ATTACHMENT0,
-                    ffi::TEXTURE_2D,
-                    dst,
-                    0,
-                );
-
-                gl.BindTexture(ffi::TEXTURE_2D, src);
-                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, ffi::LINEAR as i32);
-                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MAG_FILTER, ffi::LINEAR as i32);
-                gl.TexParameteri(
-                    ffi::TEXTURE_2D,
-                    ffi::TEXTURE_WRAP_S,
-                    ffi::CLAMP_TO_EDGE as i32,
-                );
-                gl.TexParameteri(
-                    ffi::TEXTURE_2D,
-                    ffi::TEXTURE_WRAP_T,
-                    ffi::CLAMP_TO_EDGE as i32,
-                );
-
-                gl.DrawArrays(ffi::TRIANGLES, 0, 6);
-            }
-
-            gl.DisableVertexAttribArray(program.attrib_vert as u32);
-
-            // Up
-            let program = &self.program.0.up;
-            gl.UseProgram(program.program);
-            gl.Uniform1i(program.uniform_tex, 0);
-            gl.Uniform1f(program.uniform_offset, options.offset as f32);
-
-            let vertices: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
-            gl.EnableVertexAttribArray(program.attrib_vert as u32);
-            gl.BindBuffer(ffi::ARRAY_BUFFER, 0);
-            gl.VertexAttribPointer(
-                program.attrib_vert as u32,
-                2,
-                ffi::FLOAT,
-                ffi::FALSE,
-                0,
-                vertices.as_ptr().cast(),
-            );
-
-            let src = self.textures.iter().rev();
-            let dst = self.textures.iter().rev().skip(1);
-            for (src, dst) in zip(src, dst) {
-                let dst_size = dst.size();
-                let w = dst_size.w;
-                let h = dst_size.h;
-                gl.Viewport(0, 0, w, h);
-
-                // During upsampling, half_pixel is half of the source pixel.
-                let src_size = src.size();
-                let src_w = src_size.w as f32;
-                let src_h = src_size.h as f32;
-                gl.Uniform2f(program.uniform_half_pixel, 0.5 / src_w, 0.5 / src_h);
-
-                let src = src.tex_id();
-                let dst = dst.tex_id();
-
-                trace!("drawing up {src} to {dst}");
-                gl.FramebufferTexture2D(
-                    ffi::FRAMEBUFFER,
-                    ffi::COLOR_ATTACHMENT0,
-                    ffi::TEXTURE_2D,
-                    dst,
-                    0,
-                );
-
-                gl.BindTexture(ffi::TEXTURE_2D, src);
-                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MIN_FILTER, ffi::LINEAR as i32);
-                gl.TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_MAG_FILTER, ffi::LINEAR as i32);
-                gl.TexParameteri(
-                    ffi::TEXTURE_2D,
-                    ffi::TEXTURE_WRAP_S,
-                    ffi::CLAMP_TO_EDGE as i32,
-                );
-                gl.TexParameteri(
-                    ffi::TEXTURE_2D,
-                    ffi::TEXTURE_WRAP_T,
-                    ffi::CLAMP_TO_EDGE as i32,
-                );
-
-                gl.DrawArrays(ffi::TRIANGLES, 0, 6);
-            }
-
-            gl.DisableVertexAttribArray(program.attrib_vert as u32);
-
-            gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
-            gl.DeleteFramebuffers(fbos.len() as _, fbos.as_ptr());
-        })?;
+        frame.end_offscreen();
 
         Ok(self.textures[0].clone())
     }

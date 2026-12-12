@@ -1,4 +1,3 @@
-use std::rc::Rc;
 
 use anyhow::Context as _;
 use glam::{Mat3, Vec2};
@@ -16,6 +15,7 @@ use smithay::wayland::compositor::{Blocker, BlockerState};
 use crate::animation::Animation;
 use crate::niri_render_elements;
 use crate::render_helpers::shader_element::ShaderRenderElement;
+use crate::render_helpers::renderer::AsVulkanRenderer as _;
 use crate::render_helpers::shaders::{ProgramType, Shaders};
 use crate::render_helpers::vk::{rows, NiriQuad, KIND_CUSTOM};
 use crate::render_helpers::snapshot::RenderSnapshot;
@@ -203,7 +203,7 @@ impl ClosingWindow {
                     Kind::Unspecified,
                 );
 
-                let elem = (elem);
+                let elem = elem ;
                 let elem = RescaleRenderElement::from_element(elem, Point::from((0, 0)), 1.);
 
                 let mut location = self.pos + offset;
@@ -222,9 +222,7 @@ impl ClosingWindow {
         let progress = anim.value();
         let clamped_progress = anim.clamped_value().clamp(0., 1.);
 
-        if Shaders::get(ctx.renderer)
-            .program(ProgramType::Close)
-            .is_some()
+        if Shaders::get(ctx.renderer.as_vulkan_renderer()).has(ProgramType::Close)
         {
             let area_loc = Vec2::new(view_rect.loc.x as f32, view_rect.loc.y as f32);
             let area_size = Vec2::new(view_rect.size.w as f32, view_rect.size.h as f32);
@@ -279,7 +277,7 @@ impl ClosingWindow {
             Kind::Unspecified,
         );
 
-        let elem = (elem);
+        let elem = elem ;
 
         let center = self.geo_size.to_point().downscale(2.);
         let elem = RescaleRenderElement::from_element(

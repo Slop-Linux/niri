@@ -47,7 +47,6 @@ use smithay::reexports::gbm::Modifier;
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{DeviceFd, Transform};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal};
 use smithay::wayland::drm_lease::{
@@ -2751,18 +2750,6 @@ const RENDERER_RECOVERY_DELAYS: [Duration; 5] = [
     Duration::from_secs(3),
     Duration::from_secs(10),
 ];
-
-/// Interval of the renderer context-loss check while nothing is rendered.
-
-/// A GBM device on a new open file of the KMS `node`, with its own GEM handle namespace.
-fn open_render_gbm(node: DrmNode) -> anyhow::Result<GbmDevice<DrmDeviceFd>> {
-    let path = node.dev_path().context("no path for the DRM node")?;
-    let flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK;
-    let fd = smithay::reexports::rustix::fs::open(&path, flags, smithay::reexports::rustix::fs::Mode::empty())
-        .with_context(|| format!("error opening {path:?}"))?;
-    let fd = DrmDeviceFd::new(DeviceFd::from(fd));
-    Ok(GbmDevice::new(fd)?)
-}
 
 /// Framebuffer exporter of the device's renderer GBM device, adding the framebuffers on the open
 /// file of that GBM device, where its buffers' handles are.

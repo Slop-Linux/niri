@@ -375,20 +375,15 @@ impl Thumbnail {
         };
 
         let has_border_shader = BorderRenderElement::has_shader(ctx.renderer);
-        let clip_shader = ClippedSurfaceRenderElement::shader(ctx.renderer).cloned();
         let geo = Rectangle::from_size(self.size.to_f64());
         // FIXME: deduplicate code with Tile::render_inner()
         let clip = move |elem| match elem {
             LayoutElementRenderElement::Wayland(elem) => {
-                if let Some(shader) = clip_shader.clone() {
-                    if ClippedSurfaceRenderElement::will_clip(&elem, s, geo, radius) {
-                        let elem =
-                            ClippedSurfaceRenderElement::new(elem, s, geo, shader.clone(), radius);
-                        return ThumbnailRenderElement::ClippedSurface(elem);
-                    }
+                if ClippedSurfaceRenderElement::will_clip(&elem, s, geo, radius) {
+                    let elem = ClippedSurfaceRenderElement::new(elem, s, geo, radius);
+                    return ThumbnailRenderElement::ClippedSurface(elem);
                 }
 
-                // If we don't have the shader, render it normally.
                 let elem = LayoutElementRenderElement::Wayland(elem);
                 ThumbnailRenderElement::LayoutElement(elem)
             }
@@ -1561,14 +1556,14 @@ impl Inner {
 
             let size = texture.logical_size();
             let location = Point::new((output_size.w - size.w) / 2., padding * 2.);
-            let elem = (TextureRenderElement::from_texture_buffer(
+            let elem = TextureRenderElement::from_texture_buffer(
                 texture.clone(),
                 location,
                 1.,
                 None,
                 None,
                 Kind::Unspecified,
-            ));
+            ) ;
             push(WindowMruUiRenderElement::TextureElement(elem));
         }
 

@@ -19,7 +19,6 @@ use smithay::utils::user_data::UserDataMap;
 use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, Transform};
 
 use super::encompassing_geo;
-use super::renderer::AsVulkanFrame as _;
 
 /// Buffer for offscreen rendering.
 #[derive(Debug)]
@@ -321,8 +320,6 @@ impl RenderElement<VulkanRenderer> for OffscreenRenderElement {
             opaque_regions,
             Transform::Normal,
             self.alpha,
-            None,
-            &[],
         )
     }
 

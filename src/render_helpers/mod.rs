@@ -71,7 +71,7 @@ impl<'a, R> RenderCtx<'a, R> {
 }
 
 impl<'a, R: AsVulkanRenderer> RenderCtx<'a, R> {
-    pub fn as_gles<'b>(&'b mut self) -> RenderCtx<'b, VulkanRenderer> {
+    pub fn as_vulkan<'b>(&'b mut self) -> RenderCtx<'b, VulkanRenderer> {
         RenderCtx {
             renderer: self.renderer.as_vulkan_renderer(),
             target: self.target,
@@ -142,7 +142,7 @@ impl ToRenderElement for BakedBuffer<TextureBuffer<VulkanTexture>> {
             self.dst.map(|dst| dst.to_f64()),
             kind,
         );
-        (elem)
+        elem 
     }
 }
 

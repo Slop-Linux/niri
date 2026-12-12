@@ -1,4 +1,3 @@
-use std::rc::Rc;
 
 use anyhow::Context as _;
 use glam::{Mat3, Vec2};
@@ -14,6 +13,7 @@ use crate::animation::Animation;
 use crate::niri_render_elements;
 use crate::render_helpers::offscreen::{OffscreenBuffer, OffscreenData, OffscreenRenderElement};
 use crate::render_helpers::shader_element::ShaderRenderElement;
+use crate::render_helpers::renderer::AsVulkanRenderer as _;
 use crate::render_helpers::shaders::{ProgramType, Shaders};
 use crate::render_helpers::vk::{rows, NiriQuad, KIND_CUSTOM};
 
@@ -63,7 +63,7 @@ impl OpenAnimation {
             .render(renderer, scale, elements)
             .context("error rendering to offscreen buffer")?;
 
-        if Shaders::get(renderer).program(ProgramType::Open).is_some() {
+        if Shaders::get(renderer.as_vulkan_renderer()).has(ProgramType::Open) {
             // OffscreenBuffer renders with Transform::Normal and the scale that we passed, so we
             // can assume that below.
             let offset = elem.offset();

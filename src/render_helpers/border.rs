@@ -1,4 +1,3 @@
-use std::rc::Rc;
 
 use glam::{Mat3, Vec2};
 use niri_config::{
@@ -12,10 +11,8 @@ use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, T
 
 use super::renderer::NiriRenderer;
 use super::shader_element::ShaderRenderElement;
-use super::renderer::AsVulkanRenderer as _;
 use super::shaders::{ProgramType, Shaders};
 use super::vk::{rows, NiriQuad, KIND_BORDER};
-use crate::render_helpers::renderer::AsVulkanFrame as _;
 
 /// Renders a wide variety of borders and border parts.
 ///

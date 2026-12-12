@@ -169,7 +169,7 @@ impl ConfigErrorNotification {
             None,
             Kind::Unspecified,
         );
-        Some((elem))
+        Some(elem )
     }
 }
 

@@ -5,9 +5,7 @@ use std::rc::Rc;
 use glam::{Mat3, Vec2};
 use niri_config::CornerRadius;
 use smithay::backend::renderer::element::{Element, Id, RenderElement};
-use smithay::backend::renderer::vulkan::{
-    VulkanError, VulkanFrame, VulkanRenderer, GlesTexProgram, Uniform,
-};
+use smithay::backend::renderer::vulkan::{VulkanError, VulkanFrame, VulkanRenderer};
 use smithay::backend::renderer::utils::{CommitCounter, OpaqueRegions};
 use smithay::backend::renderer::Color32F;
 use smithay::utils::user_data::UserDataMap;
@@ -15,8 +13,7 @@ use smithay::utils::{Buffer, Logical, Physical, Point, Rectangle, Scale, Size, T
 
 use crate::render_helpers::background_effect::RenderParams;
 use crate::render_helpers::effect_buffer::EffectBuffer;
-use crate::render_helpers::renderer::AsVulkanFrame as _;
-use crate::render_helpers::shaders::{mat3_uniform, Shaders};
+use crate::render_helpers::vk::{self, rows, NiriQuad, FLAG_CLIP, FLAG_POSTPROCESS};
 use crate::render_helpers::{RenderCtx, RenderTarget};
 use crate::utils::region::TransformedRegion;
 
@@ -79,7 +76,6 @@ pub struct XrayElement {
     noise: f32,
     saturation: f32,
     bg_color: Color32F,
-    program: Option<GlesTexProgram>,
 }
 
 impl Xray {
@@ -103,7 +99,6 @@ impl Xray {
         saturation: f32,
         push: &mut dyn FnMut(XrayElement),
     ) {
-        let program = Shaders::get(ctx.renderer).postprocess_and_clip.clone();
 
         let zoom = xray_pos.zoom;
         let pos_in_backdrop = xray_pos.pos_in_backdrop.upscale(zoom);
@@ -200,7 +195,6 @@ impl Xray {
                     noise,
                     saturation,
                     bg_color: *bg_color,
-                    program: program.clone(),
                 };
                 push(elem);
             }
@@ -250,7 +244,6 @@ impl Xray {
                 noise,
                 saturation,
                 bg_color: self.backdrop_color,
-                program: program.clone(),
             };
             push(elem);
         }
@@ -258,16 +251,15 @@ impl Xray {
 }
 
 impl XrayElement {
-    fn compute_uniforms(&self) -> [Uniform<'static>; 7] {
-        [
-            Uniform::new("niri_scale", self.scale),
-            Uniform::new("geo_size", <[f32; 2]>::from(self.clip_geo_size)),
-            Uniform::new("corner_radius", <[f32; 4]>::from(self.corner_radius)),
-            mat3_uniform("input_to_geo", self.input_to_clip_geo),
-            Uniform::new("noise", self.noise),
-            Uniform::new("saturation", self.saturation),
-            Uniform::new("bg_color", self.bg_color.components()),
-        ]
+    fn postprocess(&self, quad: &mut NiriQuad) {
+        quad.flags |= FLAG_CLIP | FLAG_POSTPROCESS;
+        quad.b = rows(self.input_to_clip_geo);
+        quad.params0[0] = self.clip_geo_size.x;
+        quad.params0[1] = self.clip_geo_size.y;
+        quad.params0[2] = self.scale;
+        quad.radius0 = <[f32; 4]>::from(self.corner_radius);
+        quad.params2 = [self.noise, self.saturation, 0., 0.];
+        quad.color1 = self.bg_color.components();
     }
 }
 
@@ -338,21 +330,12 @@ impl RenderElement<VulkanRenderer> for XrayElement {
             damage
         };
 
-        let uniforms = self.program.is_some().then(|| self.compute_uniforms());
-        let uniforms = uniforms.as_ref().map_or(&[][..], |x| &x[..]);
-
-        frame.render_texture_from_to(
-            &texture,
-            src,
-            dst,
-            damage,
-            // FIXME: opaque regions need to be filtered like damage.
-            &[],
-            Transform::Normal,
-            1.,
-            self.program.as_ref(),
-            uniforms,
-        )
+        // FIXME: opaque regions need to be filtered like damage.
+        let mut quad = vk::texture_quad(&texture, src, dst, Transform::Normal, 1.);
+        self.postprocess(&mut quad);
+        let pipeline = vk::pipelines(frame.renderer_mut()).quad;
+        vk::draw(frame, pipeline, quad, dst, damage, &[&texture]);
+        Ok(())
     }
 }
 
