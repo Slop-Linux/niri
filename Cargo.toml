@@ -2,7 +2,6 @@
 members = [
     "niri-config",
     "niri-ipc",
-    "niri-visual-tests",
 ]
 
 [workspace.package]
@@ -96,16 +95,12 @@ zbus = { version = "5.13.2", optional = true }
 workspace = true
 features = [
     "backend_drm",
-    "backend_egl",
     "backend_gbm",
     "backend_libinput",
     "backend_session_libseat",
     "backend_udev",
-    "backend_winit",
     "desktop",
-    "renderer_gl",
     "renderer_pixman",
-    "renderer_multi",
     "renderer_vulkan",
     "use_system_lib",
     "wayland_frontend",

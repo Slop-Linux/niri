@@ -17,7 +17,7 @@
           cairo,
           dbus,
           glslang,
-          libGL,
+          vulkan-loader,
           libdisplay-info_0_3,
           libinput,
           seatd,
@@ -45,7 +45,6 @@
             fileset = lib.fileset.unions [
               ./niri-config
               ./niri-ipc
-              ./niri-visual-tests
               ./resources
               ./build.rs
               ./src
@@ -79,7 +78,7 @@
             [
               cairo
               dbus
-              libGL
+              vulkan-loader
               libdisplay-info_0_3
               libinput
               seatd
@@ -109,12 +108,6 @@
             export XDG_RUNTIME_DIR="$(mktemp -d)"
           '';
 
-          checkFlags = [
-            # These tests require the ability to access a "valid EGL Display", but that won't work
-            # inside the Nix sandbox
-            "--skip=::egl"
-          ];
-
           postInstall =
             ''
               installShellCompletion --cmd niri \
@@ -132,13 +125,12 @@
             '';
 
           env = {
-            # Force linking with libEGL and libwayland-client so they end up in RPATH and
-            # can be discovered by `dlopen()`
+            # Force linking with the Vulkan loader so it ends up in RPATH and can be discovered by
+            # `dlopen()`
             RUSTFLAGS = toString (
               map (arg: "-C link-arg=" + arg) [
                 "-Wl,--push-state,--no-as-needed"
-                "-lEGL"
-                "-lwayland-client"
+                "-lvulkan"
                 "-Wl,--pop-state"
               ]
             );
@@ -194,12 +186,9 @@
               pkgs.rustPlatform.bindgenHook
               pkgs.pkg-config
               pkgs.glslang
-              pkgs.wrapGAppsHook4 # For `niri-visual-tests`
             ];
 
-            buildInputs = niri.buildInputs ++ [
-              pkgs.libadwaita # For `niri-visual-tests`
-            ];
+            buildInputs = niri.buildInputs;
 
             env = {
               # WARN: Do not overwrite this variable in your shell!
