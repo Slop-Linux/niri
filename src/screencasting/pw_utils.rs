@@ -34,9 +34,10 @@ use pipewire::stream::{Stream, StreamFlags, StreamListener, StreamRc, StreamStat
 use pipewire::sys::{pw_buffer, pw_check_library_version, pw_stream_queue_buffer};
 use smithay::backend::allocator::dmabuf::{AsDmabuf, Dmabuf};
 use smithay::backend::allocator::format::FormatSet;
-use smithay::backend::allocator::gbm::{GbmBuffer, GbmBufferFlags, GbmDevice};
+use smithay::backend::allocator::vulkan::{VulkanAllocator, VulkanImage};
+use smithay::backend::allocator::{Allocator, Buffer as _};
 use smithay::backend::allocator::{Format, Fourcc};
-use smithay::backend::drm::DrmDeviceFd;
+
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::{Element, RenderElement};
@@ -46,7 +47,7 @@ use smithay::backend::renderer::ExportMem;
 use smithay::output::{Output, OutputModeSource};
 use smithay::reexports::calloop::generic::Generic;
 use smithay::reexports::calloop::{Interest, LoopHandle, Mode, PostAction};
-use smithay::reexports::gbm::Modifier;
+use smithay::backend::allocator::Modifier;
 use smithay::utils::{Logical, Physical, Point, Scale, Size, Transform};
 use zbus::object_server::SignalEmitter;
 
@@ -278,7 +279,7 @@ impl PipeWire {
     #[allow(clippy::too_many_arguments)]
     pub fn start_cast(
         &self,
-        gbm: GbmDevice<DrmDeviceFd>,
+        allocator: Rc<RefCell<VulkanAllocator>>,
         formats: FormatSet,
         session_id: CastSessionId,
         stream_id: CastStreamId,
@@ -385,7 +386,7 @@ impl PipeWire {
             .param_changed({
                 let inner = inner.clone();
                 let stop_cast = stop_cast.clone();
-                let gbm = gbm.clone();
+                let allocator = allocator.clone();
                 let formats = formats.clone();
                 move |stream, (), id, pod| {
                     let id = ParamType::from_raw(id);
@@ -472,7 +473,7 @@ impl PipeWire {
                         };
 
                         let (modifier, plane_count) = match find_preferred_modifier(
-                            &gbm,
+                            &allocator,
                             format_size,
                             fourcc,
                             alternatives,
@@ -582,7 +583,7 @@ impl PipeWire {
                             // We're negotiating a single modifier, or alpha or modifier changed,
                             // so we need to do a test allocation.
                             let (modifier, plane_count) = match find_preferred_modifier(
-                                &gbm,
+                                &allocator,
                                 format_size,
                                 fourcc,
                                 vec![format.modifier() as i64],
@@ -716,7 +717,7 @@ impl PipeWire {
                             Fourcc::Xrgb8888
                         };
 
-                        let dmabuf = match allocate_dmabuf(&gbm, size, fourcc, modifier) {
+                        let dmabuf = match allocate_dmabuf(&allocator, size, fourcc, modifier) {
                             Ok(dmabuf) => dmabuf,
                             Err(err) => {
                                 warn!("error allocating dmabuf: {err:?}");
@@ -1331,18 +1332,18 @@ fn make_pod(buffer: &mut Vec<u8>, object: pod::Object) -> &Pod {
 }
 
 fn find_preferred_modifier(
-    gbm: &GbmDevice<DrmDeviceFd>,
+    allocator: &Rc<RefCell<VulkanAllocator>>,
     size: Size<u32, Physical>,
     fourcc: Fourcc,
     modifiers: Vec<i64>,
 ) -> anyhow::Result<(Modifier, usize)> {
     debug!("find_preferred_modifier: size={size:?}, fourcc={fourcc}, modifiers={modifiers:?}");
 
-    let (buffer, modifier) = allocate_buffer(gbm, size, fourcc, &modifiers)?;
+    let (buffer, modifier) = allocate_buffer(allocator, size, fourcc, &modifiers)?;
 
     let dmabuf = buffer
         .export()
-        .context("error exporting GBM buffer object as dmabuf")?;
+        .context("error exporting the Vulkan image as dmabuf")?;
     let plane_count = dmabuf.num_planes();
 
     // FIXME: Ideally this also needs to try binding the dmabuf for rendering.
@@ -1351,47 +1352,35 @@ fn find_preferred_modifier(
 }
 
 fn allocate_buffer(
-    gbm: &GbmDevice<DrmDeviceFd>,
+    allocator: &Rc<RefCell<VulkanAllocator>>,
     size: Size<u32, Physical>,
     fourcc: Fourcc,
     modifiers: &[i64],
-) -> anyhow::Result<(GbmBuffer, Modifier)> {
-    let (w, h) = (size.w, size.h);
-    let flags = GbmBufferFlags::RENDERING;
-
-    if modifiers.len() == 1 && Modifier::from(modifiers[0] as u64) == Modifier::Invalid {
-        let bo = gbm
-            .create_buffer_object::<()>(w, h, fourcc, flags)
-            .context("error creating GBM buffer object")?;
-
-        let buffer = GbmBuffer::from_bo(bo, true);
-        Ok((buffer, Modifier::Invalid))
-    } else {
-        let modifiers = modifiers
-            .iter()
-            .map(|m| Modifier::from(*m as u64))
-            .filter(|m| *m != Modifier::Invalid);
-
-        let bo = gbm
-            .create_buffer_object_with_modifiers2::<()>(w, h, fourcc, modifiers, flags)
-            .context("error creating GBM buffer object")?;
-
-        let modifier = bo.modifier();
-        let buffer = GbmBuffer::from_bo(bo, false);
-        Ok((buffer, modifier))
-    }
+) -> anyhow::Result<(VulkanImage, Modifier)> {
+    // Vulkan allocates only explicit modifiers: an implicit-modifier request gets LINEAR.
+    let modifiers: Vec<Modifier> = modifiers
+        .iter()
+        .map(|m| Modifier::from(*m as u64))
+        .map(|m| if m == Modifier::Invalid { Modifier::Linear } else { m })
+        .collect();
+    let buffer = allocator
+        .borrow_mut()
+        .create_buffer(size.w, size.h, fourcc, &modifiers)
+        .context("error allocating the Vulkan image")?;
+    let modifier = buffer.format().modifier;
+    Ok((buffer, modifier))
 }
 
 fn allocate_dmabuf(
-    gbm: &GbmDevice<DrmDeviceFd>,
+    allocator: &Rc<RefCell<VulkanAllocator>>,
     size: Size<u32, Physical>,
     fourcc: Fourcc,
     modifier: Modifier,
 ) -> anyhow::Result<Dmabuf> {
-    let (buffer, _modifier) = allocate_buffer(gbm, size, fourcc, &[u64::from(modifier) as i64])?;
+    let (buffer, _modifier) = allocate_buffer(allocator, size, fourcc, &[u64::from(modifier) as i64])?;
     let dmabuf = buffer
         .export()
-        .context("error exporting GBM buffer object as dmabuf")?;
+        .context("error exporting the Vulkan image as dmabuf")?;
     Ok(dmabuf)
 }
 

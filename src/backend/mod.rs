@@ -116,12 +116,12 @@ impl Backend {
     }
 
     #[cfg(feature = "xdp-gnome-screencast")]
-    pub fn gbm_device(
+    pub fn primary_allocator(
         &self,
-    ) -> Option<smithay::backend::allocator::gbm::GbmDevice<smithay::backend::drm::DrmDeviceFd>>
+    ) -> Option<std::rc::Rc<std::cell::RefCell<smithay::backend::allocator::vulkan::VulkanAllocator>>>
     {
         match self {
-            Backend::Tty(tty) => tty.primary_gbm_device(),
+            Backend::Tty(tty) => tty.primary_allocator(),
         }
     }
 

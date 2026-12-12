@@ -22,7 +22,6 @@
           libinput,
           seatd,
           libxkbcommon,
-          libgbm,
           pango,
           pipewire,
           pkg-config,
@@ -83,7 +82,6 @@
               libinput
               seatd
               libxkbcommon
-              libgbm
               pango
               wayland
             ]

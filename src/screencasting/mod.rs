@@ -6,13 +6,16 @@ use std::time::Duration;
 use anyhow::Context as _;
 use calloop::LoopHandle;
 use smithay::backend::allocator::format::FormatSet;
-use smithay::backend::allocator::gbm::GbmDevice;
-use smithay::backend::drm::DrmDeviceFd;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use smithay::backend::allocator::vulkan::VulkanAllocator;
+
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::vulkan::VulkanRenderer;
 use smithay::desktop::Window;
 use smithay::output::Output;
-use smithay::reexports::gbm::Modifier;
+use smithay::backend::allocator::Modifier;
 use smithay::utils::{Physical, Point, Scale, Size};
 use zbus::object_server::SignalEmitter;
 
@@ -77,11 +80,11 @@ impl Screencasting {
 }
 
 impl State {
-    fn prepare_pw_cast(&mut self) -> anyhow::Result<(GbmDevice<DrmDeviceFd>, FormatSet)> {
-        let gbm = self
+    fn prepare_pw_cast(&mut self) -> anyhow::Result<(Rc<RefCell<VulkanAllocator>>, FormatSet)> {
+        let allocator = self
             .backend
-            .gbm_device()
-            .context("no GBM device available")?;
+            .primary_allocator()
+            .context("no allocator available")?;
 
         // Ensure PipeWire is initialized.
         if self.niri.casting.pipewire.is_none() {
@@ -110,7 +113,7 @@ impl State {
             }
         }
 
-        Ok((gbm, render_formats))
+        Ok((allocator, render_formats))
     }
 
     pub fn on_pw_msg(&mut self, msg: PwToNiri) {
@@ -332,7 +335,7 @@ impl State {
             }
         };
 
-        let (gbm, render_formats) = match self.prepare_pw_cast() {
+        let (allocator, render_formats) = match self.prepare_pw_cast() {
             Ok(x) => x,
             Err(err) => {
                 warn!("error starting pending screencasts: {err:?}");
@@ -355,7 +358,7 @@ impl State {
         let mut to_stop = HashSet::new();
         for pending in self.niri.casting.pending_dynamic_casts.drain(..) {
             let res = pw.start_cast(
-                gbm.clone(),
+                allocator.clone(),
                 render_formats.clone(),
                 pending.session_id,
                 pending.stream_id,
@@ -430,7 +433,7 @@ impl State {
                     }
                 };
 
-                let (gbm, render_formats) = match self.prepare_pw_cast() {
+                let (allocator, render_formats) = match self.prepare_pw_cast() {
                     Ok(x) => x,
                     Err(err) => {
                         warn!("error starting screencast: {err:?}");
@@ -441,7 +444,7 @@ impl State {
                 let pw = self.niri.casting.pipewire.as_ref().unwrap();
 
                 let res = pw.start_cast(
-                    gbm,
+                    allocator,
                     render_formats,
                     session_id,
                     stream_id,

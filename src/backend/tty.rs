@@ -19,10 +19,10 @@ use niri_config::{Config, OutputName};
 use niri_ipc::{HSyncPolarity, VSyncPolarity};
 use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::format::FormatSet;
-use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
+use smithay::backend::allocator::vulkan::{ImageUsageFlags, VulkanAllocator};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::drm::compositor::{DrmCompositor, FrameFlags, PrimaryPlaneElement};
-use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
+use smithay::backend::drm::exporter::dmabuf::DmabufFramebufferExporter;
 use smithay::backend::drm::{
     DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType, VrrSupport,
 };
@@ -43,7 +43,7 @@ use smithay::reexports::drm::control::{
     self, connector, crtc, plane, property, AtomicCommitFlags, Device, Mode as DrmMode, ModeFlags,
     ModeTypeFlags, PlaneType, ResourceHandle,
 };
-use smithay::reexports::gbm::Modifier;
+use smithay::backend::allocator::Modifier;
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
@@ -83,6 +83,7 @@ pub struct Tty {
     libinput: Libinput,
     // The renderer on the primary render node.
     renderer: Option<VulkanRenderer>,
+    allocator: Option<Rc<RefCell<VulkanAllocator>>>,
     // DRM node corresponding to the primary GPU. May or may not be the same as
     // primary_render_node.
     primary_node: DrmNode,
@@ -109,11 +110,10 @@ pub struct Tty {
 pub type TtyRenderer<'render> = VulkanRenderer;
 pub type TtyFrame<'render, 'frame, 'buffer> = VulkanFrame<'frame, 'buffer>;
 
-type GbmDrmCompositor = DrmCompositor<
-    GbmAllocator<DrmDeviceFd>,
-    GbmFramebufferExporter<DrmDeviceFd>,
+type TtyDrmCompositor = DrmCompositor<
+    Rc<RefCell<VulkanAllocator>>,
+    DmabufFramebufferExporter,
     (OutputPresentationFeedback, Duration),
-    DrmDeviceFd,
 >;
 
 pub struct OutputDevice {
@@ -126,13 +126,8 @@ pub struct OutputDevice {
     // SAFETY: drop after all the objects used with them are dropped.
     // See https://github.com/Smithay/smithay/issues/1102.
     drm: DrmDevice,
-    gbm: GbmDevice<DrmDeviceFd>,
-    // GBM device of the renderer, the allocator and the framebuffers; after a renderer
-    // recreation on its own open file of the node (open_render_gbm). `gbm` on the master fd
-    // keeps the cursor plane buffers.
-    render_gbm: GbmDevice<DrmDeviceFd>,
-    // For display-only devices this will be the allocator from the primary device.
-    allocator: GbmAllocator<DrmDeviceFd>,
+    // Scanout buffers come from the primary GPU through Vulkan; KMS imports them by PRIME.
+    allocator: Rc<RefCell<VulkanAllocator>>,
 
     pub drm_lease_state: Option<DrmLeaseState>,
     non_desktop_connectors: HashSet<(connector::Handle, crtc::Handle)>,
@@ -365,7 +360,7 @@ struct TtyOutputState {
 
 struct Surface {
     name: OutputName,
-    compositor: GbmDrmCompositor,
+    compositor: TtyDrmCompositor,
     connector: connector::Handle,
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     gamma_props: Option<GammaProps>,
@@ -498,6 +493,7 @@ impl Tty {
             update_output_config_on_resume: false,
             debug_tint: false,
             renderer_lost: false,
+            allocator: None,
             renderer_recoveries: 0,
             ipc_outputs: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -769,10 +765,6 @@ impl Tty {
             let _span = tracy_client::span!("DrmDevice::new");
             DrmDevice::new(device_fd.clone(), false)
         }?;
-        let gbm = {
-            let _span = tracy_client::span!("GbmDevice::new");
-            GbmDevice::new(device_fd)
-        }?;
 
         // Display-only devices (no render node) render on the primary GPU.
         let render_node = if node == self.primary_node {
@@ -822,15 +814,7 @@ impl Tty {
             }
         }
 
-        let allocator_gbm = if render_node.is_some() {
-            gbm.clone()
-        } else if let Some(primary_device) = self.devices.get(&self.primary_node) {
-            primary_device.render_gbm.clone()
-        } else {
-            bail!("no allocator available for device");
-        };
-        let gbm_flags = GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT;
-        let allocator = GbmAllocator::new(allocator_gbm, gbm_flags);
+        let allocator = self.allocator.clone().context("no allocator available for device")?;
 
         let token = niri
             .event_loop
@@ -854,8 +838,6 @@ impl Tty {
             token,
             render_node,
             drm,
-            render_gbm: gbm.clone(),
-            gbm,
             allocator,
             drm_scanner: DrmScanner::new(),
             surfaces: HashMap::new(),
@@ -894,6 +876,13 @@ impl Tty {
             shaders::set_custom_open_program(&mut renderer, Some(src));
         }
         drop(config);
+
+        let allocator = VulkanAllocator::new(&phd, ImageUsageFlags::COLOR_ATTACHMENT)
+            .context("error creating the Vulkan allocator")?;
+        match &self.allocator {
+            Some(shared) => *shared.borrow_mut() = allocator,
+            None => self.allocator = Some(Rc::new(RefCell::new(allocator))),
+        }
 
         let formats = renderer.dmabuf_formats();
         self.renderer = Some(renderer);
@@ -1453,7 +1442,7 @@ impl Tty {
             // formats, even though we only ever render on the primary GPU.
             render_formats.clone(),
             device.drm.cursor_size(),
-            Some(device.gbm.clone()),
+            true,
         );
 
         let mut compositor = match res {
@@ -1481,7 +1470,7 @@ impl Tty {
                     SUPPORTED_COLOR_FORMATS,
                     render_formats,
                     device.drm.cursor_size(),
-                    Some(device.gbm.clone()),
+                    true,
                 )
                 .context("error creating DRM compositor")?
             }
@@ -2234,16 +2223,8 @@ impl Tty {
     }
 
     #[cfg(feature = "xdp-gnome-screencast")]
-    pub fn primary_gbm_device(&self) -> Option<GbmDevice<DrmDeviceFd>> {
-        // Try to find a device corresponding to the primary render node.
-        let device = self
-            .devices
-            .values()
-            .find(|d| d.render_node == Some(self.primary_render_node));
-        // Otherwise, try to get the device corresponding to the primary node.
-        let device = device.or_else(|| self.devices.get(&self.primary_node));
-
-        Some(device?.render_gbm.clone())
+    pub fn primary_allocator(&self) -> Option<Rc<RefCell<VulkanAllocator>>> {
+        self.allocator.clone()
     }
 
     pub fn set_monitors_active(&mut self, active: bool) {
@@ -2753,9 +2734,8 @@ const RENDERER_RECOVERY_DELAYS: [Duration; 5] = [
 
 /// Framebuffer exporter of the device's renderer GBM device, adding the framebuffers on the open
 /// file of that GBM device, where its buffers' handles are.
-fn framebuffer_exporter(device: &OutputDevice) -> GbmFramebufferExporter<DrmDeviceFd> {
-    GbmFramebufferExporter::new(device.render_gbm.clone(), device.render_node.into())
-        .with_framebuffer_device((*device.render_gbm).clone())
+fn framebuffer_exporter(device: &OutputDevice) -> DmabufFramebufferExporter {
+    DmabufFramebufferExporter::new(device.render_node)
 }
 
 fn primary_node_from_render_node(path: &Path) -> Option<(DrmNode, DrmNode)> {
@@ -2814,7 +2794,7 @@ fn ignored_nodes_from_config(config: &Config) -> HashSet<DrmNode> {
 }
 
 fn surface_dmabuf_feedback(
-    compositor: &GbmDrmCompositor,
+    compositor: &TtyDrmCompositor,
     primary_formats: FormatSet,
     primary_render_node: DrmNode,
     surface_render_node: Option<DrmNode>,

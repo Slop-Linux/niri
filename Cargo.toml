@@ -95,7 +95,6 @@ zbus = { version = "5.13.2", optional = true }
 workspace = true
 features = [
     "backend_drm",
-    "backend_gbm",
     "backend_libinput",
     "backend_session_libseat",
     "backend_udev",
