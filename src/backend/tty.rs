@@ -726,6 +726,49 @@ impl Tty {
         }
     }
 
+    /// The renderer and the scanout allocator live on the render node, independent of the KMS
+    /// devices: on the M4 the GPU's card has no KMS and the display (apple-drm) has no render node.
+    fn init_primary(&mut self, niri: &mut Niri) -> anyhow::Result<()> {
+        let render_node = self.primary_render_node;
+        debug!("initializing the primary renderer");
+
+        let primary_formats = self.init_primary_renderer(niri)?;
+
+        // Create the dmabuf global.
+        let default_feedback =
+            DmabufFeedbackBuilder::new(render_node.dev_id(), primary_formats.clone())
+                .build()
+                .context("error building default dmabuf feedback")?;
+        let dmabuf_global = niri
+            .dmabuf_state
+            .create_global_with_default_feedback::<State>(
+                &niri.display_handle,
+                &default_feedback,
+            );
+        assert!(self.dmabuf_global.replace(dmabuf_global).is_none());
+
+        // Update the dmabuf feedbacks for all surfaces.
+        for (node, device) in self.devices.iter_mut() {
+            for surface in device.surfaces.values_mut() {
+                match surface_dmabuf_feedback(
+                    &surface.compositor,
+                    primary_formats.clone(),
+                    self.primary_render_node,
+                    device.render_node,
+                    *node,
+                ) {
+                    Ok(feedback) => {
+                        surface.dmabuf_feedback = Some(feedback);
+                    }
+                    Err(err) => {
+                        warn!("error building dmabuf feedback: {err:?}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn device_added(
         &mut self,
         device_id: dev_t,
@@ -752,6 +795,10 @@ impl Tty {
             return Ok(());
         }
 
+        if self.dmabuf_global.is_none() {
+            self.init_primary(niri)?;
+        }
+
         let _span = tracy_client::span!("Tty::device_added");
 
         let open_flags = OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK;
@@ -774,45 +821,6 @@ impl Tty {
         };
         debug!("render node: {render_node:?}");
 
-        if render_node == Some(self.primary_render_node) && self.dmabuf_global.is_none() {
-            let render_node = self.primary_render_node;
-            debug!("initializing the primary renderer");
-
-            let primary_formats = self.init_primary_renderer(niri)?;
-
-            // Create the dmabuf global.
-            let default_feedback =
-                DmabufFeedbackBuilder::new(render_node.dev_id(), primary_formats.clone())
-                    .build()
-                    .context("error building default dmabuf feedback")?;
-            let dmabuf_global = niri
-                .dmabuf_state
-                .create_global_with_default_feedback::<State>(
-                    &niri.display_handle,
-                    &default_feedback,
-                );
-            assert!(self.dmabuf_global.replace(dmabuf_global).is_none());
-
-            // Update the dmabuf feedbacks for all surfaces.
-            for (node, device) in self.devices.iter_mut() {
-                for surface in device.surfaces.values_mut() {
-                    match surface_dmabuf_feedback(
-                        &surface.compositor,
-                        primary_formats.clone(),
-                        self.primary_render_node,
-                        device.render_node,
-                        *node,
-                    ) {
-                        Ok(feedback) => {
-                            surface.dmabuf_feedback = Some(feedback);
-                        }
-                        Err(err) => {
-                            warn!("error building dmabuf feedback: {err:?}");
-                        }
-                    }
-                }
-            }
-        }
 
         let allocator = self.allocator.clone().context("no allocator available for device")?;
 
