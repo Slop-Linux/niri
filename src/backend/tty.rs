@@ -27,7 +27,7 @@ use smithay::backend::drm::{
     DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType, VrrSupport,
 };
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
-use smithay::backend::renderer::colorimetry::ColorDescription;
+use smithay::backend::renderer::colorimetry::{ColorDescription, Luminances};
 use smithay::backend::renderer::vulkan::{VulkanFrame, VulkanRenderer};
 use smithay::backend::renderer::{Bind, DebugFlags, ImportDma};
 use smithay::backend::vulkan::{version::Version, Instance, PhysicalDevice};
@@ -673,13 +673,11 @@ impl Tty {
                         if let Ok(mut props) =
                             ConnectorProperties::try_new(&device.drm, surface.connector)
                         {
-                            let max_bpc = self
-                                .config
-                                .borrow()
-                                .outputs
-                                .find(&surface.name)
-                                .and_then(|o| o.max_bpc);
-                            set_connector_properties(&mut props, max_bpc, true);
+                            let config = self.config.borrow();
+                            let output = config.outputs.find(&surface.name);
+                            let max_bpc = output.and_then(|o| o.max_bpc);
+                            let hdr = output.is_some_and(|o| o.hdr);
+                            set_connector_properties(&mut props, max_bpc, true, hdr);
                         } else {
                             warn!("failed to get connector properties");
                         }
@@ -1316,7 +1314,7 @@ impl Tty {
 
         let mut orientation = None;
         if let Ok(mut props) = ConnectorProperties::try_new(&device.drm, connector.handle()) {
-            set_connector_properties(&mut props, config.max_bpc, true);
+            set_connector_properties(&mut props, config.max_bpc, true, config.hdr);
 
             match props.get_panel_orientation() {
                 Ok(x) => orientation = Some(x),
@@ -1535,7 +1533,18 @@ impl Tty {
 
         // Apple's internal panels are P3-D65 and DCP shows the primary plane without gamut
         // conversion (colour space 12, FW 0x226df0); other outputs are taken as sRGB.
-        let color = if is_laptop_panel(&connector_name) {
+        // HDR outputs scan out BT.2100 PQ; the DCP tags the plane BT.2020 / PQ (m4-drivers
+        // hdr-output). 1000 cd/m² matches the mastering peak sent in HDR_OUTPUT_METADATA.
+        let color = if config.hdr {
+            ColorDescription {
+                luminances: Luminances {
+                    min: 0.005,
+                    max: 1000.0,
+                    reference: 203.0,
+                },
+                ..ColorDescription::BT2100_PQ
+            }
+        } else if is_laptop_panel(&connector_name) {
             ColorDescription::DISPLAY_P3
         } else {
             ColorDescription::SRGB
@@ -2449,7 +2458,7 @@ impl Tty {
 
                 if let Ok(mut props) = ConnectorProperties::try_new(&device.drm, surface.connector)
                 {
-                    set_connector_properties(&mut props, config.max_bpc, false);
+                    set_connector_properties(&mut props, config.max_bpc, false, config.hdr);
                 } else {
                     warn!("failed to get connector properties");
                 }
@@ -3359,6 +3368,29 @@ impl<'a> ConnectorProperties<'a> {
         Ok(())
     }
 
+    /// HDR10 static metadata (struct hdr_output_metadata, HDMI type 1): SMPTE ST 2084 EOTF,
+    /// BT.2020 primaries and D65 in 0.00002 units, mastering 0.005..1000 cd/m².
+    fn set_hdr(&mut self) -> anyhow::Result<()> {
+        let (info, _) = self.find(c"HDR_OUTPUT_METADATA")?;
+        let handle = info.handle();
+        let mut meta = [0u8; 32];
+        meta[4] = 2; // HDMI_EOTF_SMPTE_ST2084
+        let words: [u16; 12] = [
+            35400, 14600, 8500, 39850, 6550, 2300, 15635, 16450, 1000, 50, 1000, 400,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            meta[6 + 2 * i..8 + 2 * i].copy_from_slice(&w.to_ne_bytes());
+        }
+        let blob = self
+            .device
+            .create_property_blob(&meta)
+            .context("error creating HDR metadata blob")?;
+        self.requests
+            .add_property::<connector::Handle>(self.connector, handle, blob);
+        self.has_change = true;
+        Ok(())
+    }
+
     fn set_max_bpc(&mut self, max_bpc: MaxBpc) -> anyhow::Result<u64> {
         let (info, value) = self.find(c"max bpc")?;
 
@@ -3403,6 +3435,7 @@ fn set_connector_properties(
     props: &mut ConnectorProperties,
     max_bpc: Option<MaxBpc>,
     reset_hdr: bool,
+    hdr: bool,
 ) {
     if let Some(max_bpc) = max_bpc {
         if let Err(err) = props.set_max_bpc(max_bpc) {
@@ -3410,7 +3443,11 @@ fn set_connector_properties(
         }
     }
 
-    if reset_hdr {
+    if hdr {
+        if let Err(err) = props.set_hdr() {
+            warn!("failed to set HDR metadata: {err}");
+        }
+    } else if reset_hdr {
         if let Err(err) = props.reset_hdr() {
             debug!("failed to set HDR properties: {err}");
         }

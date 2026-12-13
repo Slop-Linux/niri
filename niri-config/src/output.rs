@@ -69,6 +69,9 @@ pub struct Output {
     pub variable_refresh_rate: Option<Vrr>,
     #[knuffel(child)]
     pub focus_at_startup: bool,
+    /// Output HDR10: BT.2100 PQ through HDR_OUTPUT_METADATA.
+    #[knuffel(child)]
+    pub hdr: bool,
     // Deprecated; use layout.background_color.
     #[knuffel(child)]
     pub background_color: Option<Color>,
@@ -99,6 +102,7 @@ impl Default for Output {
         Self {
             off: false,
             focus_at_startup: false,
+            hdr: false,
             name: String::new(),
             scale: None,
             transform: Transform::Normal,
