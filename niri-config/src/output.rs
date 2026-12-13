@@ -71,7 +71,7 @@ pub struct Output {
     pub focus_at_startup: bool,
     /// Output HDR10: BT.2100 PQ through HDR_OUTPUT_METADATA.
     #[knuffel(child)]
-    pub hdr: bool,
+    pub hdr: Option<Hdr>,
     // Deprecated; use layout.background_color.
     #[knuffel(child)]
     pub background_color: Option<Color>,
@@ -102,7 +102,7 @@ impl Default for Output {
         Self {
             off: false,
             focus_at_startup: false,
-            hdr: false,
+            hdr: None,
             name: String::new(),
             scale: None,
             transform: Transform::Normal,
@@ -137,6 +137,17 @@ pub struct Position {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MaxBpc(pub niri_ipc::MaxBpc);
+
+/// Luminances of an HDR output, in cd/m².
+#[derive(knuffel::Decode, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hdr {
+    /// Peak of the display, for one whose EDID gives none.
+    #[knuffel(property, default = 1000)]
+    pub peak: u16,
+    /// What SDR white is shown at (BT.2408: 203).
+    #[knuffel(property, default = 203)]
+    pub reference: u16,
+}
 
 #[derive(knuffel::Decode, Debug, Clone, PartialEq, Default)]
 pub struct Vrr {

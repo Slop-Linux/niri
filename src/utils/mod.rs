@@ -637,5 +637,5 @@ mod tests {
 }
 
 /// The colour description of an output's scanned-out values, in the output's user data.
-#[derive(Debug, Clone, Copy)]
-pub struct OutputColor(pub smithay::backend::renderer::colorimetry::ColorDescription);
+#[derive(Debug)]
+pub struct OutputColor(pub std::cell::Cell<smithay::backend::renderer::colorimetry::ColorDescription>);

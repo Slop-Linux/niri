@@ -1,7 +1,6 @@
 use std::mem;
 
 use anyhow::{ensure, Context as _};
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::{Id, RenderElementStates};
 use smithay::backend::renderer::vulkan::{VulkanFrame, VulkanRenderer, VulkanTexture};
@@ -184,6 +183,14 @@ impl EffectBuffer {
                 reason = "renderer id changed";
 
                 self.offscreen = None;
+            } else if crate::render_helpers::OFFSCREEN_COLOR.get().is_some()
+                && renderer.texture_color(texture) != crate::render_helpers::offscreen_color(renderer)
+            {
+                // An HDR output wants its linear scene; that texture then serves every target.
+
+                reason = "colour changed";
+
+                self.offscreen = None;
             }
         } else {
             reason = "first render";
@@ -197,8 +204,9 @@ impl EffectBuffer {
             span.emit_text(reason);
 
             let texture: VulkanTexture = renderer
-                .create_buffer(Fourcc::Abgr8888, self.size)
+                .create_buffer(crate::render_helpers::offscreen_fourcc(), self.size)
                 .context("error creating texture")?;
+            renderer.set_texture_color(&texture, crate::render_helpers::offscreen_color(renderer));
 
             let buffer_size = self.size.to_logical(1, Transform::Normal).to_physical(1);
             let damage = OutputDamageTracker::new(buffer_size, self.scale, Transform::Normal);

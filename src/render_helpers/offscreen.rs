@@ -1,7 +1,6 @@
 use std::cell::RefCell;
 
 use anyhow::Context as _;
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::element::utils::{Relocate, RelocateRenderElement};
 use smithay::backend::renderer::element::{
@@ -117,6 +116,14 @@ impl OffscreenBuffer {
                 reason = "renderer id changed";
 
                 *inner = None;
+            } else if crate::render_helpers::OFFSCREEN_COLOR.get().is_some()
+                && renderer.texture_color(texture) != crate::render_helpers::offscreen_color(renderer)
+            {
+                // An HDR output wants its linear scene; that texture then serves every target.
+
+                reason = "colour changed";
+
+                *inner = None;
             }
         } else {
             reason = "first render";
@@ -130,8 +137,9 @@ impl OffscreenBuffer {
             span.emit_text(reason);
 
             let texture: VulkanTexture = renderer
-                .create_buffer(Fourcc::Abgr8888, src_size)
+                .create_buffer(crate::render_helpers::offscreen_fourcc(), src_size)
                 .context("error creating texture")?;
+            renderer.set_texture_color(&texture, crate::render_helpers::offscreen_color(renderer));
 
             let buffer_size = src_size.to_logical(1, Transform::Normal).to_physical(1);
             let damage = OutputDamageTracker::new(buffer_size, scale, Transform::Normal);

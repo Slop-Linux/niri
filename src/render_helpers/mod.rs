@@ -170,6 +170,27 @@ pub fn encompassing_geo(
         .unwrap_or_default()
 }
 
+thread_local! {
+    /// Colour description of the textures elements are composed in while the elements of an
+    /// HDR output are collected: the output's linear scene. `None` is 8-bit sRGB.
+    pub static OFFSCREEN_COLOR: std::cell::Cell<Option<smithay::backend::renderer::colorimetry::ColorDescription>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Format of an intermediate texture: FP16 for an HDR output, where values exceed SDR white.
+pub fn offscreen_fourcc() -> Fourcc {
+    if OFFSCREEN_COLOR.get().is_some() {
+        Fourcc::Abgr16161616f
+    } else {
+        Fourcc::Abgr8888
+    }
+}
+
+/// Colour id of an intermediate texture.
+pub fn offscreen_color(renderer: &VulkanRenderer) -> u32 {
+    OFFSCREEN_COLOR.get().map_or(0, |color| renderer.color_id(&color))
+}
+
 pub fn create_texture(
     renderer: &mut VulkanRenderer,
     size: Size<i32, Physical>,

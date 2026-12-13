@@ -2825,16 +2825,24 @@ impl Niri {
         }
     }
 
-    /// Asks color-managed clients for the widest description among the outputs.
-    fn update_preferred_color(&mut self, outputs: impl Iterator<Item = Output>) {
-        use smithay::backend::renderer::colorimetry::ColorDescription;
-        let wide = outputs.into_iter().any(|output| {
-            output
-                .user_data()
-                .get::<crate::utils::OutputColor>()
-                .is_some_and(|color| color.0 == ColorDescription::DISPLAY_P3)
-        });
-        let preferred = if wide { ColorDescription::DISPLAY_P3 } else { ColorDescription::SRGB };
+    /// Asks color-managed clients for the widest description among the outputs: an HDR
+    /// output's, else Display P3 of a wide-gamut panel, else sRGB.
+    pub fn update_preferred_color(&mut self, outputs: impl Iterator<Item = Output>) {
+        use smithay::backend::renderer::colorimetry::{ColorDescription, TransferFunction};
+        let mut preferred = ColorDescription::SRGB;
+        for output in outputs {
+            let Some(color) = output.user_data().get::<crate::utils::OutputColor>() else {
+                continue;
+            };
+            let color = color.0.get();
+            if color.transfer == TransferFunction::St2084Pq {
+                preferred = color;
+                break;
+            }
+            if color == ColorDescription::DISPLAY_P3 {
+                preferred = color;
+            }
+        }
         self.color_management_state.set_preferred(preferred);
     }
 

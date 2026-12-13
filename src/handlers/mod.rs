@@ -871,7 +871,7 @@ impl smithay::wayland::color_management::ColorManagementHandler for State {
         output
             .user_data()
             .get::<crate::utils::OutputColor>()
-            .map_or(smithay::backend::renderer::colorimetry::ColorDescription::SRGB, |color| color.0)
+            .map_or(smithay::backend::renderer::colorimetry::ColorDescription::SRGB, |color| color.0.get())
     }
 }
 smithay::delegate_color_management!(State);
