@@ -8,7 +8,9 @@ layout(location = 0) out vec4 out_color;
 Quad niri_q;
 
 vec4 niri_texture(uint t, vec2 uv) {
-    return texture(nonuniformEXT(sampler2D(textures[t & 0xffffffu], samplers[t >> 24])), uv);
+    uint slot = t & 0xffffffu;
+    vec4 c = texture(nonuniformEXT(sampler2D(textures[slot], samplers[t >> 24])), uv);
+    return color_convert(pc.colors, c, pc.colors.slot_colors[slot], pc.target);
 }
 
 mat3 niri_mat(vec4 r0, vec4 r1) {

@@ -135,6 +135,12 @@ impl Blur {
             self.textures[0].size()
         );
 
+        // The passes stay in the source's colour description.
+        let color = frame.renderer_mut().texture_color(source);
+        for texture in &self.textures {
+            frame.renderer_mut().set_texture_color(texture, color);
+        }
+
         let pipeline = vk::pipelines(frame.renderer_mut()).quad;
         let offset = options.offset as f32;
         let pass = |frame: &mut VulkanFrame<'_, '_>,

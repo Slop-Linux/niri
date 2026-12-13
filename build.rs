@@ -25,6 +25,7 @@ fn main() {
     let dir = PathBuf::from("src/render_helpers/shaders/vk");
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed={}", dir.join("common.glsl").display());
+    println!("cargo:rerun-if-changed={}", dir.join("color.glsl").display());
     for name in ["niri.vert", "niri.frag"] {
         let src = dir.join(name);
         println!("cargo:rerun-if-changed={}", src.display());

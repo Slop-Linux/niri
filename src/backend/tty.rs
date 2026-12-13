@@ -27,6 +27,7 @@ use smithay::backend::drm::{
     DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata, DrmEventTime, DrmNode, NodeType, VrrSupport,
 };
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+use smithay::backend::renderer::colorimetry::ColorDescription;
 use smithay::backend::renderer::vulkan::{VulkanFrame, VulkanRenderer};
 use smithay::backend::renderer::{Bind, DebugFlags, ImportDma};
 use smithay::backend::vulkan::{version::Version, Instance, PhysicalDevice};
@@ -63,7 +64,7 @@ use crate::frame_clock::FrameClock;
 use crate::niri::{Niri, RedrawState, State};
 use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::{shaders, RenderCtx, RenderTarget};
-use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
+use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, OutputColor, PanelOrientation};
 
 // 10-bit first: apple-drm's primary planes scan out XR30/AR30 but not the BGR order, and
 // gradients, shadows and blur band in 8 bits.
@@ -363,6 +364,8 @@ struct Surface {
     name: OutputName,
     compositor: TtyDrmCompositor,
     connector: connector::Handle,
+    /// What the scanned-out values mean.
+    color: ColorDescription,
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
@@ -1530,8 +1533,18 @@ impl Tty {
         let sequence_delta_plot_name =
             tracy_client::PlotName::new_leak(format!("{connector_name} sequence delta"));
 
+        // Apple's internal panels are P3-D65 and DCP shows the primary plane without gamut
+        // conversion (colour space 12, FW 0x226df0); other outputs are taken as sRGB.
+        let color = if is_laptop_panel(&connector_name) {
+            ColorDescription::DISPLAY_P3
+        } else {
+            ColorDescription::SRGB
+        };
+        output.user_data().insert_if_missing(|| OutputColor(color));
+
         let surface = Surface {
             name: output_name,
+            color,
             connector: connector.handle(),
             compositor,
             dmabuf_feedback,
@@ -1889,7 +1902,9 @@ impl Tty {
             target: RenderTarget::Output,
             xray: None,
         };
+        crate::render_helpers::surface::SCANOUT_COLOR.set(Some(surface.color));
         let mut elements = niri.render_to_vec(ctx, output, true);
+        crate::render_helpers::surface::SCANOUT_COLOR.set(None);
 
         // Visualize the damage, if enabled.
         if niri.debug_draw_damage {
@@ -1932,7 +1947,10 @@ impl Tty {
         let mut context_lost = false;
         // Hand them over to the DRM.
         let drm_compositor = &mut surface.compositor;
-        match drm_compositor.render_frame::<_, _>(renderer, &elements, [0.; 4], flags) {
+        renderer.set_output_color(Some(renderer.color_id(&surface.color)));
+        let res = drm_compositor.render_frame::<_, _>(renderer, &elements, [0.; 4], flags);
+        renderer.set_output_color(None);
+        match res {
             Ok(res) => {
                 let needs_sync = res.needs_sync()
                     || self

@@ -252,6 +252,9 @@ impl RenderElement<VulkanRenderer> for FramebufferEffectElement {
                 Rectangle::from_size(size),
                 Filter::LINEAR,
             );
+            // The copy holds the target's colour description.
+            let color = frame.current_color();
+            frame.renderer_mut().set_texture_color(&framebuffer, color);
             let framebuffer = &framebuffer;
 
             // If blur is off, use the unblurred texture.

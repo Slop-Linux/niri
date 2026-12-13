@@ -102,6 +102,7 @@ use smithay::wayland::shell::wlr_layer::{self, Layer, WlrLayerShellState};
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::XdgShellState;
 use smithay::wayland::shm::ShmState;
+use smithay::wayland::color_management::ColorManagementState;
 #[cfg(test)]
 use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
 use smithay::wayland::socket::ListeningSocketSource;
@@ -320,6 +321,7 @@ pub struct Niri {
     // https://github.com/niri-wm/niri/issues/619
     #[cfg(test)]
     pub single_pixel_buffer_state: SinglePixelBufferState,
+    pub color_management_state: ColorManagementState,
 
     pub seat: Seat<State>,
     /// Scancodes of the keys to suppress.
@@ -760,6 +762,7 @@ impl State {
     pub fn refresh_and_flush_clients(&mut self) {
         let _span = tracy_client::span!("State::refresh_and_flush_clients");
 
+        self.niri.color_management_state.send_pending();
         self.refresh();
 
         // Advance animations to the current time (not target render time) before rendering outputs
@@ -2379,6 +2382,10 @@ impl Niri {
 
         #[cfg(test)]
         let single_pixel_buffer_state = SinglePixelBufferState::new::<State>(&display_handle);
+        let color_management_state = ColorManagementState::new::<State>(
+            &display_handle,
+            smithay::backend::renderer::colorimetry::ColorDescription::SRGB,
+        );
 
         let mut seat: Seat<State> = seat_state.new_wl_seat(&display_handle, backend.seat_name());
         let keyboard = match seat.add_keyboard(
@@ -2573,6 +2580,7 @@ impl Niri {
             mutter_x11_interop_state,
             #[cfg(test)]
             single_pixel_buffer_state,
+            color_management_state,
 
             seat,
             keyboard_focus: KeyboardFocus::Layout { surface: None },
@@ -2817,8 +2825,23 @@ impl Niri {
         }
     }
 
+    /// Asks color-managed clients for the widest description among the outputs.
+    fn update_preferred_color(&mut self, outputs: impl Iterator<Item = Output>) {
+        use smithay::backend::renderer::colorimetry::ColorDescription;
+        let wide = outputs.into_iter().any(|output| {
+            output
+                .user_data()
+                .get::<crate::utils::OutputColor>()
+                .is_some_and(|color| color.0 == ColorDescription::DISPLAY_P3)
+        });
+        let preferred = if wide { ColorDescription::DISPLAY_P3 } else { ColorDescription::SRGB };
+        self.color_management_state.set_preferred(preferred);
+    }
+
     pub fn add_output(&mut self, output: Output, refresh_interval: Option<Duration>, vrr: bool) {
         let global = output.create_global::<State>(&self.display_handle);
+        let outputs = self.global_space.outputs().cloned().chain([output.clone()]).collect::<Vec<_>>();
+        self.update_preferred_color(outputs.into_iter());
 
         let name = output.user_data().get::<OutputName>().unwrap();
 
@@ -2914,6 +2937,8 @@ impl Niri {
 
         self.layout.remove_output(output);
         self.global_space.unmap_output(output);
+        let outputs = self.global_space.outputs().cloned().collect::<Vec<_>>();
+        self.update_preferred_color(outputs.into_iter());
         self.reposition_outputs(None);
         self.gamma_control_manager_state.output_removed(output);
 

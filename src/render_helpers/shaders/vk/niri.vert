@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "color.glsl"
 #include "common.glsl"
 
 layout(location = 0) out vec2 v_coords;

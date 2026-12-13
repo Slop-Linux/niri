@@ -46,4 +46,7 @@ layout(push_constant, scalar) uniform Push {
     vec4 proj_x;
     vec4 proj_y;
     Quads instances;
+    Colors colors;
+    // Colour id of the image drawn into.
+    uint target;
 } pc;

@@ -7,6 +7,11 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Physical, Point, Scale};
 use smithay::wayland::compositor::{with_surface_tree_downward, TraversalAction};
 
+use std::cell::Cell;
+
+use smithay::backend::allocator::{Buffer as _, Fourcc};
+use smithay::backend::renderer::colorimetry::ColorDescription;
+
 use super::texture::TextureBuffer;
 use super::BakedBuffer;
 
@@ -81,6 +86,41 @@ pub fn render_snapshot_from_surface_tree(
     );
 }
 
+thread_local! {
+    /// Colour description of the output whose elements are being collected for scanout, see
+    /// [`scanout_kind`].
+    pub static SCANOUT_COLOR: Cell<Option<ColorDescription>> = const { Cell::new(None) };
+}
+
+/// A surface buffer goes to a plane as is, so it is a scanout candidate only when its values
+/// already mean what the output shows. YUV buffers stay candidates: DCP converts their colour
+/// space itself, and the renderer cannot sample them.
+fn scanout_kind(kind: Kind, states: &smithay::wayland::compositor::SurfaceData) -> Kind {
+    let Some(output) = SCANOUT_COLOR.get() else {
+        return kind;
+    };
+    if kind != Kind::ScanoutCandidate {
+        return kind;
+    }
+    let yuv = states
+        .data_map
+        .get::<RendererSurfaceStateUserData>()
+        .and_then(|data| data.lock().unwrap().buffer().cloned())
+        .and_then(|buffer| smithay::wayland::dmabuf::get_dmabuf(&buffer).ok().map(|d| d.format().code))
+        .is_some_and(|code| {
+            matches!(
+                code,
+                Fourcc::Nv12 | Fourcc::Nv16 | Fourcc::Nv24 | Fourcc::P010 | Fourcc::P210
+            )
+        });
+    let color = smithay::wayland::color_management::surface_color(states).unwrap_or(ColorDescription::SRGB);
+    if yuv || color == output {
+        kind
+    } else {
+        Kind::Unspecified
+    }
+}
+
 pub fn push_elements_from_surface_tree<R>(
     renderer: &mut R,
     surface: &WlSurface,
@@ -129,6 +169,7 @@ pub fn push_elements_from_surface_tree<R>(
                 };
 
                 if has_view {
+                    let kind = scanout_kind(kind, states);
                     match WaylandSurfaceRenderElement::from_surface(
                         renderer, surface, states, location, alpha, kind,
                     ) {

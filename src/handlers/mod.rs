@@ -861,3 +861,17 @@ impl MutterX11InteropHandler for State {}
 delegate_mutter_x11_interop!(State);
 
 delegate_single_pixel_buffer!(State);
+
+impl smithay::wayland::color_management::ColorManagementHandler for State {
+    fn color_management_state(&mut self) -> &mut smithay::wayland::color_management::ColorManagementState {
+        &mut self.niri.color_management_state
+    }
+
+    fn output_color(&self, output: &Output) -> smithay::backend::renderer::colorimetry::ColorDescription {
+        output
+            .user_data()
+            .get::<crate::utils::OutputColor>()
+            .map_or(smithay::backend::renderer::colorimetry::ColorDescription::SRGB, |color| color.0)
+    }
+}
+smithay::delegate_color_management!(State);

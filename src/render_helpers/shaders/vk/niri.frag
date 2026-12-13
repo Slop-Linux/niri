@@ -1,5 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#include "color.glsl"
 #include "common.glsl"
 
 layout(set = 0, binding = 0) uniform texture2D textures[];
@@ -11,8 +12,11 @@ layout(location = 0) out vec4 out_color;
 
 float niri_scale;
 
+// Samples in the description of the image drawn into.
 vec4 tex(uint t, vec2 uv) {
-    return texture(nonuniformEXT(sampler2D(textures[t & 0xffffffu], samplers[t >> 24])), uv);
+    uint slot = t & 0xffffffu;
+    vec4 c = texture(nonuniformEXT(sampler2D(textures[slot], samplers[t >> 24])), uv);
+    return color_convert(pc.colors, c, pc.colors.slot_colors[slot], pc.target);
 }
 
 vec2 apply(vec4 r0, vec4 r1, vec2 p) {
@@ -371,8 +375,9 @@ void main() {
 
     vec4 color;
     switch (q.kind) {
-    case KIND_BORDER: color = border(q); break;
-    case KIND_SHADOW: color = shadow(q); break;
+    // Border and shadow colours are sRGB.
+    case KIND_BORDER: color = color_convert(pc.colors, border(q), 0u, pc.target); break;
+    case KIND_SHADOW: color = color_convert(pc.colors, shadow(q), 0u, pc.target); break;
     case KIND_RESIZE: color = resize(q); break;
     case KIND_TEXTURE: color = textured(q); break;
     case KIND_BLUR_DOWN: out_color = blur_down(q); return;

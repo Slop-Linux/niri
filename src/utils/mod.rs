@@ -635,3 +635,7 @@ mod tests {
         check((0, 0, 10, 20), (20, 30, 40, 50), (0, 0));
     }
 }
+
+/// The colour description of an output's scanned-out values, in the output's user data.
+#[derive(Debug, Clone, Copy)]
+pub struct OutputColor(pub smithay::backend::renderer::colorimetry::ColorDescription);

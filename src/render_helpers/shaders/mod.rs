@@ -95,6 +95,7 @@ fn compile_custom(
     let mut program = String::from(
         "#version 460\n#extension GL_EXT_nonuniform_qualifier : require\n",
     );
+    program.push_str(include_str!("vk/color.glsl"));
     program.push_str(include_str!("vk/common.glsl"));
     program.push_str(include_str!("vk/custom_prelude.glsl"));
     program.push_str(src);
