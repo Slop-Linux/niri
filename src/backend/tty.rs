@@ -66,11 +66,11 @@ use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::{shaders, RenderCtx, RenderTarget};
 use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, OutputColor, PanelOrientation};
 
-// 10-bit first: apple-drm's primary planes scan out XR30/AR30 but not the BGR order, and
-// gradients, shadows and blur band in 8 bits.
 /// The framebuffer of an HDR output: half float, CoreAnimation's 'RGhA'.
 const HDR_COLOR_FORMAT: Fourcc = Fourcc::Abgr16161616f;
 
+// 10-bit first: apple-drm's primary planes scan out XR30/AR30 but not the BGR order, and
+// gradients, shadows and blur band in 8 bits.
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 7] = [
     Fourcc::Xrgb2101010,
     Fourcc::Xbgr2101010,
@@ -680,7 +680,9 @@ impl Tty {
                             let output = config.outputs.find(&surface.name);
                             let max_bpc = output.and_then(|o| o.max_bpc);
                             let hdr = hdr_luminances(&surface.color);
-                            set_connector_properties(&mut props, max_bpc, true, hdr);
+                            if let Err(err) = set_connector_properties(&mut props, max_bpc, true, hdr) {
+                                warn!("error restoring connector properties: {err:?}");
+                            }
                         } else {
                             warn!("failed to get connector properties");
                         }
@@ -1318,7 +1320,7 @@ impl Tty {
         let mut orientation = None;
         if let Ok(mut props) = ConnectorProperties::try_new(&device.drm, connector.handle()) {
             let hdr = hdr_luminances(&output_color(&device.drm, connector.handle(), &connector_name, &config));
-            set_connector_properties(&mut props, config.max_bpc, true, hdr);
+            set_connector_properties(&mut props, config.max_bpc, true, hdr)?;
 
             match props.get_panel_orientation() {
                 Ok(x) => orientation = Some(x),
@@ -1948,7 +1950,9 @@ impl Tty {
                 flags.remove(primary_scanout_flag);
                 flags.remove(FrameFlags::ALLOW_OVERLAY_PLANE_SCANOUT);
             }
-            if debug.disable_cursor_plane {
+            // The 8-bit cursor plane carries sRGB pixels. In PQ mode apple-drm tags
+            // native RGB layers as PQ, so blend the cursor into the linear EDR plane.
+            if hdr || debug.disable_cursor_plane {
                 flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
             }
             if debug.skip_cursor_only_updates_during_vrr {
@@ -2467,19 +2471,38 @@ impl Tty {
 
                 if let Ok(mut props) = ConnectorProperties::try_new(&device.drm, surface.connector)
                 {
-                    let color = output_color(&device.drm, surface.connector, &surface.name.connector, &config);
+                    let color = output_color(
+                        &device.drm,
+                        surface.connector,
+                        &surface.name.connector,
+                        &config,
+                    );
                     let was_hdr = hdr_luminances(&surface.color).is_some();
-                    set_connector_properties(&mut props, config.max_bpc, was_hdr, hdr_luminances(&color));
-                    if color != surface.color {
-                        let is_hdr = hdr_luminances(&color).is_some();
-                        if is_hdr != was_hdr {
-                            let format = if is_hdr { HDR_COLOR_FORMAT } else { SUPPORTED_COLOR_FORMATS[0] };
-                            if let Err(err) =
-                                surface.compositor.set_format(device.allocator.clone(), format, [Modifier::Linear])
-                            {
-                                warn!("error changing the framebuffer format: {err:?}");
-                            }
+                    let hdr = hdr_luminances(&color);
+                    // Allocate the new swapchain before switching the sink or publishing
+                    // its new colour description to clients.
+                    if hdr.is_some() != was_hdr {
+                        let format = if hdr.is_some() {
+                            HDR_COLOR_FORMAT
+                        } else {
+                            SUPPORTED_COLOR_FORMATS[0]
+                        };
+                        if let Err(err) = surface.compositor.set_format(
+                            device.allocator.clone(),
+                            format,
+                            [Modifier::Linear],
+                        ) {
+                            warn!("error changing the framebuffer format: {err:?}");
+                            continue;
                         }
+                    }
+                    if let Err(err) =
+                        set_connector_properties(&mut props, config.max_bpc, was_hdr, hdr)
+                    {
+                        warn!("error changing connector properties: {err:?}");
+                        continue;
+                    }
+                    if color != surface.color {
                         surface.color = color;
                         surface.compositor.reset_buffers();
                         color_changed.push((node, crtc, color));
@@ -3467,7 +3490,7 @@ impl<'a> ConnectorProperties<'a> {
 
     /// HDR10 static metadata (struct hdr_output_metadata, HDMI type 1): SMPTE ST 2084 EOTF,
     /// BT.2020 primaries and D65 in 0.00002 units, mastering 0.005 cd/m² to the output's peak.
-    fn set_hdr(&mut self, luminances: Luminances) -> anyhow::Result<()> {
+    fn set_hdr(&mut self, luminances: Luminances) -> anyhow::Result<u64> {
         let peak = luminances.max as u16;
         let (info, _) = self.find(c"HDR_OUTPUT_METADATA")?;
         let handle = info.handle();
@@ -3483,10 +3506,11 @@ impl<'a> ConnectorProperties<'a> {
             .device
             .create_property_blob(&meta)
             .context("error creating HDR metadata blob")?;
+        let id = blob.as_blob().unwrap();
         self.requests
             .add_property::<connector::Handle>(self.connector, handle, blob);
         self.has_change = true;
-        Ok(())
+        Ok(id)
     }
 
     fn set_max_bpc(&mut self, max_bpc: MaxBpc) -> anyhow::Result<u64> {
@@ -3534,26 +3558,32 @@ fn set_connector_properties(
     max_bpc: Option<MaxBpc>,
     reset_hdr: bool,
     hdr: Option<Luminances>,
-) {
+) -> anyhow::Result<()> {
     if let Some(max_bpc) = max_bpc {
         if let Err(err) = props.set_max_bpc(max_bpc) {
             debug!("failed to set `max bpc` property: {err}");
         }
     }
 
-    if let Some(luminances) = hdr {
-        if let Err(err) = props.set_hdr(luminances) {
-            warn!("failed to set HDR metadata: {err}");
+    let blob = if let Some(luminances) = hdr {
+        Some(props.set_hdr(luminances)?)
+    } else {
+        if reset_hdr {
+            if let Err(err) = props.reset_hdr() {
+                debug!("failed to set HDR properties: {err}");
+            }
         }
-    } else if reset_hdr {
-        if let Err(err) = props.reset_hdr() {
-            debug!("failed to set HDR properties: {err}");
-        }
-    }
+        None
+    };
 
-    if let Err(err) = props.commit() {
-        warn!("failed to atomically commit properties: {err}");
+    let result = props.commit();
+    // The connector state holds its own reference after a successful commit.
+    if let Some(id) = blob {
+        if let Err(err) = props.device.destroy_property_blob(id) {
+            warn!("error destroying HDR metadata blob: {err}");
+        }
     }
+    result
 }
 
 fn is_vrr_capable(device: &DrmDevice, connector: connector::Handle) -> Option<bool> {
