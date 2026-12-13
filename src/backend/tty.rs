@@ -1720,7 +1720,8 @@ impl Tty {
             state @ (RedrawState::Idle
             | RedrawState::Queued
             | RedrawState::WaitingForEstimatedVBlank(_)
-            | RedrawState::WaitingForEstimatedVBlankAndQueued(_)) => {
+            | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
+            | RedrawState::WaitingForDeadline(_)) => {
                 // This is an error!() because it shouldn't happen, but on some systems it somehow
                 // does. Kernel sending rogue vblank events?
                 //
@@ -1759,6 +1760,8 @@ impl Tty {
 
                 feedback.presented::<_, smithay::utils::Monotonic>(time, refresh, seq, flags);
 
+                output_state.frame_clock.frame_presented(presentation_time, target_presentation_time);
+
                 if !presentation_time.is_zero() {
                     let misprediction_s =
                         presentation_time.as_secs_f64() - target_presentation_time.as_secs_f64();
@@ -1790,7 +1793,7 @@ impl Tty {
                 .non_continuous_frame(surface.vblank_frame_name);
             surface.vblank_frame = Some(vblank_frame);
 
-            niri.queue_redraw(&output);
+            niri.queue_redraw_at_deadline(&output);
         } else {
             niri.send_frame_callbacks(&output);
         }
@@ -1814,6 +1817,7 @@ impl Tty {
             RedrawState::Idle => unreachable!(),
             RedrawState::Queued => unreachable!(),
             RedrawState::WaitingForVBlank { .. } => unreachable!(),
+            RedrawState::WaitingForDeadline(_) => unreachable!(),
             RedrawState::WaitingForEstimatedVBlank(_) => (),
             // The timer fired just in front of a redraw.
             RedrawState::WaitingForEstimatedVBlankAndQueued(_) => {
@@ -1965,6 +1969,7 @@ impl Tty {
                                 RedrawState::Queued => (),
                                 RedrawState::WaitingForVBlank { .. } => unreachable!(),
                                 RedrawState::WaitingForEstimatedVBlank(_) => unreachable!(),
+                                RedrawState::WaitingForDeadline(_) => unreachable!(),
                                 RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
                                     niri.event_loop.remove(token);
                                 }
@@ -2961,6 +2966,7 @@ fn queue_estimated_vblank_timer(
         RedrawState::Idle => unreachable!(),
         RedrawState::Queued => (),
         RedrawState::WaitingForVBlank { .. } => unreachable!(),
+        RedrawState::WaitingForDeadline(_) => unreachable!(),
         RedrawState::WaitingForEstimatedVBlank(token)
         | RedrawState::WaitingForEstimatedVBlankAndQueued(token) => {
             output_state.redraw_state = RedrawState::WaitingForEstimatedVBlank(token);

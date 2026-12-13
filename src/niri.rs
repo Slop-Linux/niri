@@ -501,6 +501,8 @@ pub enum RedrawState {
     WaitingForEstimatedVBlank(RegistrationToken),
     /// A redraw is queued on top of the above.
     WaitingForEstimatedVBlankAndQueued(RegistrationToken),
+    /// A redraw waits for the frame clock's render deadline before the next vblank.
+    WaitingForDeadline(RegistrationToken),
 }
 
 pub struct PopupGrabState {
@@ -641,9 +643,9 @@ impl RedrawState {
             }
 
             // A redraw is already queued.
-            value @ (RedrawState::Queued | RedrawState::WaitingForEstimatedVBlankAndQueued(_)) => {
-                value
-            }
+            value @ (RedrawState::Queued
+            | RedrawState::WaitingForEstimatedVBlankAndQueued(_)
+            | RedrawState::WaitingForDeadline(_)) => value,
 
             // We're waiting for VBlank, request a redraw afterwards.
             RedrawState::WaitingForVBlank { .. } => RedrawState::WaitingForVBlank {
@@ -2908,6 +2910,7 @@ impl Niri {
             RedrawState::WaitingForVBlank { .. } => (),
             RedrawState::WaitingForEstimatedVBlank(token) => self.event_loop.remove(token),
             RedrawState::WaitingForEstimatedVBlankAndQueued(token) => self.event_loop.remove(token),
+            RedrawState::WaitingForDeadline(token) => self.event_loop.remove(token),
         }
 
         self.stop_casts_for_target(CastTarget::output(output));
@@ -3659,6 +3662,36 @@ impl Niri {
     pub fn queue_redraw(&mut self, output: &Output) {
         let state = self.output_state.get_mut(output).unwrap();
         state.redraw_state = mem::take(&mut state.redraw_state).queue_redraw();
+    }
+
+    /// Queues a redraw for the frame clock's render deadline: the latest start that still makes
+    /// the next vblank, so the frame takes the newest client commits and input. At once if the
+    /// deadline has passed or the clock has none.
+    pub fn queue_redraw_at_deadline(&mut self, output: &Output) {
+        let state = self.output_state.get_mut(output).unwrap();
+        if !matches!(state.redraw_state, RedrawState::Idle) {
+            state.redraw_state = mem::take(&mut state.redraw_state).queue_redraw();
+            return;
+        }
+        let Some(deadline) = state.frame_clock.render_deadline() else {
+            state.redraw_state = RedrawState::Queued;
+            return;
+        };
+        let timer = Timer::from_duration(deadline.saturating_sub(get_monotonic_time()));
+        let output_ = output.clone();
+        let token = self
+            .event_loop
+            .insert_source(timer, move |_, _, state| {
+                if let Some(s) = state.niri.output_state.get_mut(&output_) {
+                    if matches!(s.redraw_state, RedrawState::WaitingForDeadline(_)) {
+                        s.redraw_state = RedrawState::Queued;
+                        s.frame_clock.arm();
+                    }
+                }
+                TimeoutAction::Drop
+            })
+            .unwrap();
+        state.redraw_state = RedrawState::WaitingForDeadline(token);
     }
 
     pub fn redraw_queued_outputs(&mut self, backend: &mut Backend) {
@@ -4602,6 +4635,7 @@ impl Niri {
 
     fn redraw(&mut self, backend: &mut Backend, output: &Output) {
         let _span = tracy_client::span!("Niri::redraw");
+        let started = get_monotonic_time();
 
         // Verify our invariant.
         let state = self.output_state.get_mut(output).unwrap();
@@ -4611,6 +4645,7 @@ impl Niri {
         ));
 
         let target_presentation_time = state.frame_clock.next_presentation_time();
+        let at_deadline = state.frame_clock.take_armed();
 
         // Freeze the clock at the target time.
         self.clock.set_unadjusted(target_presentation_time);
@@ -4647,6 +4682,12 @@ impl Niri {
 
         let is_locked = self.is_locked();
         let state = self.output_state.get_mut(output).unwrap();
+
+        if res == RenderResult::Submitted {
+            state
+                .frame_clock
+                .rendered(get_monotonic_time().saturating_sub(started), at_deadline);
+        }
 
         if res == RenderResult::Skipped {
             // Update the redraw state on failed render.
