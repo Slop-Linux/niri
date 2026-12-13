@@ -177,6 +177,23 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// The linear scene description of an HDR output while there is one. Snapshots of windows
+    /// are taken outside of an output's rendering, so they are in it whenever an output is HDR;
+    /// such a texture is converted like any other on an SDR output.
+    pub static SNAPSHOT_COLOR: std::cell::Cell<Option<smithay::backend::renderer::colorimetry::ColorDescription>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Format of a window snapshot, see [`SNAPSHOT_COLOR`].
+pub fn snapshot_fourcc() -> Fourcc {
+    if SNAPSHOT_COLOR.get().is_some() {
+        Fourcc::Abgr16161616f
+    } else {
+        Fourcc::Abgr8888
+    }
+}
+
 /// Format of an intermediate texture: FP16 for an HDR output, where values exceed SDR white.
 pub fn offscreen_fourcc() -> Fourcc {
     if OFFSCREEN_COLOR.get().is_some() {
@@ -237,6 +254,11 @@ pub fn render_to_texture(
     let _span = tracy_client::span!();
 
     let mut texture = create_texture(renderer, size, fourcc).context("error creating texture")?;
+    if fourcc == Fourcc::Abgr16161616f {
+        if let Some(color) = SNAPSHOT_COLOR.get() {
+            renderer.set_texture_color(&texture, renderer.color_id(&color));
+        }
+    }
 
     let sync_point = {
         let mut target = renderer

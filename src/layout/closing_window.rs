@@ -2,7 +2,6 @@
 use anyhow::Context as _;
 use glam::{Mat3, Vec2};
 use niri_config::BlockOutFrom;
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::utils::{
     Relocate, RelocateRenderElement, RescaleRenderElement,
 };
@@ -109,7 +108,7 @@ impl ClosingWindow {
                 renderer,
                 scale,
                 Transform::Normal,
-                Fourcc::Abgr8888,
+                crate::render_helpers::snapshot_fourcc(),
                 &elements,
             )
             .context("error rendering to texture")?;

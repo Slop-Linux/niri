@@ -1873,6 +1873,17 @@ impl Tty {
 
         let mut rv = RenderResult::Skipped;
 
+        crate::render_helpers::SNAPSHOT_COLOR.set(
+            self.devices
+                .values()
+                .flat_map(|device| device.surfaces.values())
+                .find(|surface| surface.scene.is_some())
+                .map(|surface| ColorDescription {
+                    transfer: TransferFunction::Linear,
+                    ..surface.color
+                }),
+        );
+
         let tty_state: &TtyOutputState = output.user_data().get().unwrap();
         let Some(device) = self.devices.get_mut(&tty_state.node) else {
             error!("missing output device");

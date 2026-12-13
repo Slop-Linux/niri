@@ -1,7 +1,6 @@
 use std::cell::OnceCell;
 
 use niri_config::BlockOutFrom;
-use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::{Kind, RenderElement};
 use smithay::backend::renderer::vulkan::{VulkanRenderer, VulkanTexture};
 use smithay::utils::{Logical, Physical, Point, Rectangle, Scale, Size, Transform};
@@ -72,7 +71,7 @@ where
                     ctx.renderer,
                     scale,
                     Transform::Normal,
-                    Fourcc::Abgr8888,
+                    crate::render_helpers::snapshot_fourcc(),
                     &elements,
                 ) {
                     Ok((texture, _sync_point, geo)) => Some((texture, geo)),
@@ -99,7 +98,7 @@ where
                     ctx.renderer,
                     scale,
                     Transform::Normal,
-                    Fourcc::Abgr8888,
+                    crate::render_helpers::snapshot_fourcc(),
                     &elements,
                 ) {
                     Ok((texture, _sync_point, geo)) => Some((texture, geo)),
@@ -125,7 +124,7 @@ where
                     ctx.renderer,
                     scale,
                     Transform::Normal,
-                    Fourcc::Abgr8888,
+                    crate::render_helpers::snapshot_fourcc(),
                     &elements,
                 ) {
                     Ok((texture, _sync_point, geo)) => Some((texture, geo)),
