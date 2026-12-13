@@ -2668,7 +2668,7 @@ checksum = "b7c388c1b5e93756d0c740965c41e8822f866621d41acbdf6336a6a168f8840c"
 [[package]]
 name = "smithay"
 version = "0.7.0"
-source = "git+https://github.com/Slop-Linux/smithay.git?branch=m4%2Fvulkan#521e34a14d49a326a0666c350f5d0846a2551885"
+source = "git+https://github.com/Slop-Linux/smithay.git?branch=m4%2Fvulkan#c6b8c705f11824266fa2686f4f725179a7587e86"
 dependencies = [
  "appendlist",
  "ash",
@@ -2713,7 +2713,7 @@ dependencies = [
 [[package]]
 name = "smithay-drm-extras"
 version = "0.1.0"
-source = "git+https://github.com/Slop-Linux/smithay.git?branch=m4%2Fvulkan#521e34a14d49a326a0666c350f5d0846a2551885"
+source = "git+https://github.com/Slop-Linux/smithay.git?branch=m4%2Fvulkan#c6b8c705f11824266fa2686f4f725179a7587e86"
 dependencies = [
  "drm",
  "libdisplay-info",
