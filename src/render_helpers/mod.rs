@@ -301,9 +301,9 @@ pub fn render_to_shm(
     buffer: &WlBuffer,
     elements: &[impl RenderElement<VulkanRenderer>],
     states: RenderElementStates,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<VulkanMapping> {
     let _span = tracy_client::span!();
-    shm::with_buffer_contents_mut(buffer, |shm_buffer, shm_len, buffer_data| {
+    shm::with_buffer_contents_mut(buffer, |_, shm_len, buffer_data| {
         let (size, _scale, _transform) = damage_tracker.mode().try_into().unwrap();
         let fourcc = Fourcc::Xrgb8888;
 
@@ -334,17 +334,18 @@ pub fn render_to_shm(
             )
             .context("error rendering")?;
 
-        let mapping =
-            copy_framebuffer(renderer, &target, fourcc).context("error copying framebuffer")?;
-        let bytes = renderer
-            .map_texture(&mapping)
-            .context("error mapping texture")?;
+        copy_framebuffer(renderer, &target, fourcc).context("error copying framebuffer")
+    })
+    .context("expected shm buffer, but didn't get one")?
+}
 
-        unsafe {
-            let _span = tracy_client::span!("copy_nonoverlapping");
-            ptr::copy_nonoverlapping(bytes.as_ptr(), shm_buffer.cast(), shm_len);
-        }
-
+/// Copies a finished readback of render_to_shm into its shm buffer.
+pub fn copy_to_shm(buffer: &WlBuffer, mapping: &VulkanMapping) -> anyhow::Result<()> {
+    let _span = tracy_client::span!();
+    let bytes = mapping.bytes().context("error mapping texture")?;
+    shm::with_buffer_contents_mut(buffer, |shm_buffer, shm_len, _| {
+        ensure!(bytes.len() == shm_len, "readback size changed");
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), shm_buffer.cast(), shm_len) };
         Ok(())
     })
     .context("expected shm buffer, but didn't get one")?

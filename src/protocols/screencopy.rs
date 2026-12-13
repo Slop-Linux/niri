@@ -9,6 +9,7 @@ use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::allocator::{Buffer, Fourcc};
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::sync::SyncPoint;
+use smithay::backend::renderer::vulkan::VulkanMapping;
 use smithay::output::{Output, WeakOutput};
 use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
@@ -716,6 +717,34 @@ impl Screencopy {
 
         // Mark frame as submitted to ensure destructor isn't run.
         self.submitted = true;
+    }
+
+    /// Submits once the readback of a shm frame is done, after copying it into the buffer,
+    /// without waiting for the GPU here.
+    pub fn submit_after_readback<T>(self, mapping: VulkanMapping, event_loop: &LoopHandle<'_, T>) {
+        let timestamp = get_monotonic_time();
+        let fence = mapping.fence();
+        let finish = move |screencopy: Self| {
+            let ScreencopyBuffer::Shm(buffer) = screencopy.buffer() else { unreachable!() };
+            match crate::render_helpers::copy_to_shm(buffer, &mapping) {
+                Ok(()) => screencopy.submit(false, timestamp),
+                Err(err) => warn!("error copying screencopy readback: {err:?}"),
+            }
+        };
+        match fence {
+            None => finish(self),
+            Some(fd) => {
+                let source = Generic::new(fd, Interest::READ, Mode::OneShot);
+                let mut pending = Some((self, finish));
+                event_loop
+                    .insert_source(source, move |_, _, _| {
+                        let (screencopy, finish) = pending.take().unwrap();
+                        finish(screencopy);
+                        Ok(PostAction::Remove)
+                    })
+                    .unwrap();
+            }
+        }
     }
 
     pub fn submit_after_sync<T>(

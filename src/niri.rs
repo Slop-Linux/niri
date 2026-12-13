@@ -488,6 +488,21 @@ pub struct OutputState {
     pub debug_damage_tracker: OutputDamageTracker,
 }
 
+/// A screencopy frame rendered and copied on the GPU, submitted to the client when done.
+pub enum ScreencopyRendered {
+    Dmabuf(SyncPoint),
+    Shm(smithay::backend::renderer::vulkan::VulkanMapping),
+}
+
+impl ScreencopyRendered {
+    fn submit<T>(self, screencopy: Screencopy, event_loop: &LoopHandle<'_, T>) {
+        match self {
+            Self::Dmabuf(sync) => screencopy.submit_after_sync(false, Some(sync), event_loop),
+            Self::Shm(mapping) => screencopy.submit_after_readback(mapping, event_loop),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub enum RedrawState {
     /// The compositor is idle.
@@ -5374,9 +5389,7 @@ impl Niri {
                             screencopy,
                         );
                         match render_result {
-                            Ok(sync) => {
-                                queue.pop().submit_after_sync(false, sync, &self.event_loop);
-                            }
+                            Ok(rendered) => rendered.submit(queue.pop(), &self.event_loop),
                             Err(err) => {
                                 // Recreate damage tracker to report full damage next check.
                                 *damage_tracker =
@@ -5437,7 +5450,7 @@ impl Niri {
             states,
             &screencopy,
         );
-        let res = res.map(|sync| screencopy.submit_after_sync(false, sync, &self.event_loop));
+        let res = res.map(|rendered| rendered.submit(screencopy, &self.event_loop));
 
         if res.is_err() {
             // Recreate damage tracker to report full damage next check.
@@ -5484,22 +5497,17 @@ impl Niri {
         elements: &[impl RenderElement<VulkanRenderer>],
         states: RenderElementStates,
         screencopy: &Screencopy,
-    ) -> anyhow::Result<Option<SyncPoint>> {
-        let sync = match screencopy.buffer() {
-            ScreencopyBuffer::Dmabuf(dmabuf) => {
-                let sync =
-                    render_to_dmabuf(renderer, damage_tracker, dmabuf.clone(), elements, states)
-                        .context("error rendering to screencopy dmabuf")?;
-                Some(sync)
-            }
-            ScreencopyBuffer::Shm(wl_buffer) => {
+    ) -> anyhow::Result<ScreencopyRendered> {
+        Ok(match screencopy.buffer() {
+            ScreencopyBuffer::Dmabuf(dmabuf) => ScreencopyRendered::Dmabuf(
+                render_to_dmabuf(renderer, damage_tracker, dmabuf.clone(), elements, states)
+                    .context("error rendering to screencopy dmabuf")?,
+            ),
+            ScreencopyBuffer::Shm(wl_buffer) => ScreencopyRendered::Shm(
                 render_to_shm(renderer, damage_tracker, wl_buffer, elements, states)
-                    .context("error rendering to screencopy shm buffer")?;
-                None
-            }
-        };
-
-        Ok(sync)
+                    .context("error rendering to screencopy shm buffer")?,
+            ),
+        })
     }
 
     #[cfg(not(feature = "xdp-gnome-screencast"))]
