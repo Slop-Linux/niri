@@ -7,12 +7,14 @@ use crate::utils::get_monotonic_time;
 const BUDGET_DECAY_FRAMES: u32 = 30;
 const BUDGET_STEP_UP: Duration = Duration::from_micros(1000);
 const BUDGET_STEP_DOWN: Duration = Duration::from_micros(250);
-/// Kept above the slowest recent render, for the commit to reach the display.
-const BUDGET_MARGIN: Duration = Duration::from_micros(1500);
-/// Kept above a budget that missed its vblank. The J713 panel through DCP misses below about
-/// 2.6 ms at 60 Hz with renders of 0.2-0.5 ms (measured on VT3 with vkmark fifo).
+/// The display time to start from: what a queued frame needs before its vblank for the GPU
+/// to finish it and the commit to reach the panel.
+const DISPLAY_START: Duration = Duration::from_micros(1500);
+/// Added to the display time of a frame that missed. On J713 at 60 Hz through DCP, frames
+/// missed with 2.4-2.6 ms after the render idle (vkmark fifo) and with 3.6-4.1 ms during a
+/// foot text flood (measured on VT3).
 const MISS_MARGIN: Duration = Duration::from_micros(500);
-/// On-time frames before the missed budget is probed again, a step lower.
+/// On-time frames before the display time is probed a step lower.
 const MISS_AGE_FRAMES: u32 = 3600;
 
 #[derive(Debug)]
@@ -22,19 +24,21 @@ pub struct FrameClock {
     vrr: bool,
     /// How long before its vblank a frame starts rendering: grows by a step on a frame that
     /// missed its vblank, shrinks by a step after BUDGET_DECAY_FRAMES frames that all made it,
-    /// down to the slowest recent render (redraw start to queued) plus BUDGET_MARGIN and to
-    /// the last missed budget plus MISS_MARGIN.
+    /// down to the slowest recent render (redraw start to queued) plus the display time.
     budget: Duration,
     on_time: u32,
-    /// The budget that last missed plus MISS_MARGIN, lowered a step every MISS_AGE_FRAMES
-    /// on-time frames.
-    missed: Duration,
+    /// The time a queued frame needs before its vblank: raised by a frame that rendered within
+    /// its budget and missed (to what it had left plus MISS_MARGIN), lowered a step every
+    /// MISS_AGE_FRAMES on-time frames.
+    display: Duration,
     since_miss: u32,
     /// The slowest render of each of the last two decay windows.
     slowest: [Duration; 2],
     /// The redraw in progress started at the render deadline; the queued frame did.
     armed: bool,
     queued_at_deadline: bool,
+    /// The render time of the queued frame.
+    last_render: Duration,
 }
 
 impl FrameClock {
@@ -52,11 +56,12 @@ impl FrameClock {
             vrr,
             budget: refresh_interval.map_or(Duration::ZERO, |r| r / 2),
             on_time: 0,
-            missed: Duration::ZERO,
+            display: DISPLAY_START,
             since_miss: 0,
             slowest: [Duration::ZERO; 2],
             armed: false,
             queued_at_deadline: false,
+            last_render: Duration::ZERO,
         }
     }
 
@@ -89,6 +94,7 @@ impl FrameClock {
     pub fn rendered(&mut self, duration: Duration, at_deadline: bool) {
         self.slowest[1] = self.slowest[1].max(duration);
         self.queued_at_deadline = at_deadline;
+        self.last_render = duration;
     }
 
     /// A queued frame for `target` was presented at `presentation_time`.
@@ -101,22 +107,33 @@ impl FrameClock {
             return;
         };
         if presentation_time > target + refresh / 2 {
-            self.missed = self.missed.max(self.budget + MISS_MARGIN);
-            self.since_miss = 0;
+            // A render that fit the budget and still missed says what the display needs; a
+            // render longer than the budget (a pipeline compiled on first use) only says that
+            // render was slow.
+            if self.last_render < self.budget {
+                self.display = self.display.max(self.budget - self.last_render + MISS_MARGIN);
+                self.since_miss = 0;
+            }
             self.budget = (self.budget + BUDGET_STEP_UP).min(refresh);
             self.on_time = 0;
-            debug!(budget = ?self.budget, late = ?(presentation_time - target), "frame missed its vblank");
+            debug!(
+                budget = ?self.budget,
+                render = ?self.last_render,
+                display = ?self.display,
+                late = ?(presentation_time - target),
+                "frame missed its vblank"
+            );
             return;
         }
         self.on_time += 1;
         self.since_miss += 1;
         if self.since_miss >= MISS_AGE_FRAMES {
             self.since_miss = 0;
-            self.missed = self.missed.saturating_sub(BUDGET_STEP_DOWN);
+            self.display = self.display.saturating_sub(BUDGET_STEP_DOWN).max(DISPLAY_START);
         }
         if self.on_time >= BUDGET_DECAY_FRAMES {
             self.on_time = 0;
-            let floor = (self.slowest[0].max(self.slowest[1]) + BUDGET_MARGIN).max(self.missed);
+            let floor = self.slowest[0].max(self.slowest[1]) + self.display;
             self.slowest = [self.slowest[1], Duration::ZERO];
             self.budget = self.budget.saturating_sub(BUDGET_STEP_DOWN).max(floor).min(refresh);
             debug!(budget = ?self.budget, ?floor, "frame budget");
