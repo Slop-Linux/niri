@@ -220,7 +220,8 @@ impl RenderElement<VulkanRenderer> for FramebufferEffectElement {
             } else {
                 trace!("creating framebuffer texture sized {} × {}", size.w, size.h);
                 let renderer = guard.as_mut();
-                let texture = renderer.create_buffer(Fourcc::Abgr8888, size)?;
+                // FP16 keeps the 10-bit scene behind the effect.
+                let texture = renderer.create_buffer(Fourcc::Abgr16161616f, size)?;
                 inner.framebuffer.insert(texture)
             };
 

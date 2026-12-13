@@ -93,7 +93,8 @@ impl Blur {
             // debug!("creating texture for step {i} sized {w} × {h}");
 
             let texture: VulkanTexture =
-                create_texture(Fourcc::Abgr8888, size).context("error creating texture")?;
+                // FP16: the downsample chain of a large radius bands in 8 bits on the 10-bit panel.
+                create_texture(Fourcc::Abgr16161616f, size).context("error creating texture")?;
             self.textures.push(texture);
         }
 

@@ -65,9 +65,10 @@ use crate::render_helpers::debug::draw_damage;
 use crate::render_helpers::{shaders, RenderCtx, RenderTarget};
 use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, PanelOrientation};
 
-// specific 10-bit formats for multigpu setup,
-// i.e. copying from rendering Nvidia dGPU to target iGPU.
-const SUPPORTED_COLOR_FORMATS: [Fourcc; 6] = [
+// 10-bit first: apple-drm's primary planes scan out XR30/AR30 but not the BGR order, and
+// gradients, shadows and blur band in 8 bits.
+const SUPPORTED_COLOR_FORMATS: [Fourcc; 7] = [
+    Fourcc::Xrgb2101010,
     Fourcc::Xbgr2101010,
     Fourcc::Abgr2101010,
     Fourcc::Xrgb8888,
