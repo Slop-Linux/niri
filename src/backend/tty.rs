@@ -28,8 +28,8 @@ use smithay::backend::drm::{
 };
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
 use smithay::backend::renderer::colorimetry::{ColorDescription, Luminances, TransferFunction};
-use smithay::backend::renderer::vulkan::{VulkanFrame, VulkanRenderer, VulkanTexture};
-use smithay::backend::renderer::{Bind, DebugFlags, ImportDma, Offscreen, Texture};
+use smithay::backend::renderer::vulkan::{VulkanFrame, VulkanRenderer};
+use smithay::backend::renderer::{Bind, DebugFlags, ImportDma};
 use smithay::backend::vulkan::{version::Version, Instance, PhysicalDevice};
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
@@ -48,7 +48,7 @@ use smithay::backend::allocator::Modifier;
 use smithay::reexports::input::Libinput;
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::reexports::wayland_protocols;
-use smithay::utils::{DeviceFd, Size, Transform};
+use smithay::utils::{DeviceFd, Transform};
 use smithay::wayland::dmabuf::{DmabufFeedback, DmabufFeedbackBuilder, DmabufGlobal};
 use smithay::wayland::drm_lease::{
     DrmLease, DrmLeaseBuilder, DrmLeaseRequest, DrmLeaseState, LeaseRejected,
@@ -68,6 +68,9 @@ use crate::utils::{get_monotonic_time, is_laptop_panel, logical_output, OutputCo
 
 // 10-bit first: apple-drm's primary planes scan out XR30/AR30 but not the BGR order, and
 // gradients, shadows and blur band in 8 bits.
+/// The framebuffer of an HDR output: half float, CoreAnimation's 'RGhA'.
+const HDR_COLOR_FORMAT: Fourcc = Fourcc::Abgr16161616f;
+
 const SUPPORTED_COLOR_FORMATS: [Fourcc; 7] = [
     Fourcc::Xrgb2101010,
     Fourcc::Xbgr2101010,
@@ -366,8 +369,6 @@ struct Surface {
     connector: connector::Handle,
     /// What the scanned-out values mean.
     color: ColorDescription,
-    /// FP16 scene an HDR output is composed in: linear light in the output's primaries.
-    scene: Option<VulkanTexture>,
     dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     gamma_props: Option<GammaProps>,
     /// Gamma change to apply upon session resume.
@@ -943,12 +944,6 @@ impl Tty {
 
         self.renderer_lost = false;
         self.renderer = None;
-        // Textures of the lost renderer.
-        for device in self.devices.values_mut() {
-            for surface in device.surfaces.values_mut() {
-                surface.scene = None;
-            }
-        }
         if let Err(err) = self.init_primary_renderer(niri) {
             warn!("error recreating the primary renderer: {err:?}");
             self.schedule_renderer_recovery(niri);
@@ -1410,6 +1405,12 @@ impl Tty {
 
         let renderer = self.renderer.as_ref().context("no renderer")?;
         let render_formats = Bind::<Dmabuf>::supported_formats(renderer).unwrap_or_default();
+        let color = output_color(&device.drm, connector.handle(), &connector_name, &config);
+        let color_formats: &[Fourcc] = if hdr_luminances(&color).is_some() {
+            &[HDR_COLOR_FORMAT]
+        } else {
+            &SUPPORTED_COLOR_FORMATS
+        };
 
         // Filter out the CCS modifiers as they have increased bandwidth, causing some monitor
         // configurations to stop working.
@@ -1456,7 +1457,7 @@ impl Tty {
             None,
             device.allocator.clone(),
             framebuffer_exporter(device),
-            SUPPORTED_COLOR_FORMATS,
+            color_formats.iter().copied(),
             // This is only used to pick a good internal format, so it can use the surface's render
             // formats, even though we only ever render on the primary GPU.
             render_formats.clone(),
@@ -1486,7 +1487,7 @@ impl Tty {
                     None,
                     device.allocator.clone(),
                     framebuffer_exporter(device),
-                    SUPPORTED_COLOR_FORMATS,
+                    color_formats.iter().copied(),
                     render_formats,
                     device.drm.cursor_size(),
                     true,
@@ -1540,7 +1541,6 @@ impl Tty {
         let sequence_delta_plot_name =
             tracy_client::PlotName::new_leak(format!("{connector_name} sequence delta"));
 
-        let color = output_color(&device.drm, connector.handle(), &connector_name, &config);
         output
             .user_data()
             .insert_if_missing(|| OutputColor(std::cell::Cell::new(color)));
@@ -1549,7 +1549,6 @@ impl Tty {
         let surface = Surface {
             name: output_name,
             color,
-            scene: None,
             connector: connector.handle(),
             compositor,
             dmabuf_feedback,
@@ -1877,11 +1876,8 @@ impl Tty {
             self.devices
                 .values()
                 .flat_map(|device| device.surfaces.values())
-                .find(|surface| surface.scene.is_some())
-                .map(|surface| ColorDescription {
-                    transfer: TransferFunction::Linear,
-                    ..surface.color
-                }),
+                .find(|surface| hdr_luminances(&surface.color).is_some())
+                .map(|surface| framebuffer_color(&surface.color)),
         );
 
         let tty_state: &TtyOutputState = output.user_data().get().unwrap();
@@ -1912,33 +1908,8 @@ impl Tty {
             return rv;
         };
 
-        // An HDR output is composed in linear light: blending PQ values is not blending light.
-        // The scene is in the buffer's own orientation and size, and is encoded to PQ by the
-        // renderer at the end of the frame.
-        if surface.color.transfer == TransferFunction::St2084Pq {
-            let (w, h) = surface.compositor.pending_mode().size();
-            let size = Size::<i32, smithay::utils::Buffer>::from((w as i32, h as i32));
-            if surface.scene.as_ref().is_none_or(|scene| scene.size() != size) {
-                surface.scene = match renderer.create_buffer(Fourcc::Abgr16161616f, size) {
-                    Ok(scene) => {
-                        let linear = ColorDescription {
-                            transfer: TransferFunction::Linear,
-                            ..surface.color
-                        };
-                        renderer.set_texture_color(&scene, renderer.color_id(&linear));
-                        // The new scene has no picture yet: every buffer is drawn in full.
-                        surface.compositor.reset_buffers();
-                        Some(scene)
-                    }
-                    Err(err) => {
-                        warn!("error creating the HDR scene: {err:?}");
-                        None
-                    }
-                };
-            }
-        } else {
-            surface.scene = None;
-        }
+        let hdr = hdr_luminances(&surface.color).is_some();
+        let framebuffer = framebuffer_color(&surface.color);
 
         // Render the elements.
         let ctx = RenderCtx {
@@ -1946,11 +1917,8 @@ impl Tty {
             target: RenderTarget::Output,
             xray: None,
         };
-        crate::render_helpers::surface::SCANOUT_COLOR.set(Some(surface.color));
-        crate::render_helpers::OFFSCREEN_COLOR.set(surface.scene.as_ref().map(|_| ColorDescription {
-            transfer: TransferFunction::Linear,
-            ..surface.color
-        }));
+        crate::render_helpers::surface::SCANOUT_COLOR.set(Some(framebuffer));
+        crate::render_helpers::OFFSCREEN_COLOR.set(hdr.then_some(framebuffer));
         let mut elements = niri.render_to_vec(ctx, output, true);
         crate::render_helpers::OFFSCREEN_COLOR.set(None);
         crate::render_helpers::surface::SCANOUT_COLOR.set(None);
@@ -1983,11 +1951,6 @@ impl Tty {
             if debug.disable_cursor_plane {
                 flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
             }
-            // The cursor image is sRGB and a plane shows its values as they are: on an HDR
-            // output it is composed in the scene.
-            if surface.scene.is_some() {
-                flags.remove(FrameFlags::ALLOW_CURSOR_PLANE_SCANOUT);
-            }
             if debug.skip_cursor_only_updates_during_vrr {
                 let output_state = niri.output_state.get(output).unwrap();
                 if output_state.frame_clock.vrr() {
@@ -2001,10 +1964,8 @@ impl Tty {
         let mut context_lost = false;
         // Hand them over to the DRM.
         let drm_compositor = &mut surface.compositor;
-        renderer.set_output_color(Some(renderer.color_id(&surface.color)));
-        renderer.set_output_scene(surface.scene.clone());
+        renderer.set_output_color(Some(renderer.color_id(&framebuffer)));
         let res = drm_compositor.render_frame::<_, _>(renderer, &elements, [0.; 4], flags);
-        renderer.set_output_scene(None);
         renderer.set_output_color(None);
         match res {
             Ok(res) => {
@@ -2510,6 +2471,15 @@ impl Tty {
                     let was_hdr = hdr_luminances(&surface.color).is_some();
                     set_connector_properties(&mut props, config.max_bpc, was_hdr, hdr_luminances(&color));
                     if color != surface.color {
+                        let is_hdr = hdr_luminances(&color).is_some();
+                        if is_hdr != was_hdr {
+                            let format = if is_hdr { HDR_COLOR_FORMAT } else { SUPPORTED_COLOR_FORMATS[0] };
+                            if let Err(err) =
+                                surface.compositor.set_format(device.allocator.clone(), format, [Modifier::Linear])
+                            {
+                                warn!("error changing the framebuffer format: {err:?}");
+                            }
+                        }
                         surface.color = color;
                         surface.compositor.reset_buffers();
                         color_changed.push((node, crtc, color));
@@ -3345,10 +3315,28 @@ fn hdr_luminances(color: &ColorDescription) -> Option<Luminances> {
     (color.transfer == TransferFunction::St2084Pq).then_some(color.luminances)
 }
 
-/// What an output's scanned-out values mean. Apple's internal panels are P3-D65 and DCP shows
-/// the primary plane without gamut conversion (colour space 12, FW 0x226df0); other outputs
-/// are taken as sRGB. HDR outputs scan out BT.2100 PQ, the DCP tags the plane BT.2020 / PQ
-/// (m4-drivers hdr-output); the peak is the EDID's desired content maximum when it has one.
+/// The framebuffer of an HDR output, as macOS composes it: CoreAnimation's half-float surface
+/// (IOMFBDisplay::framebuffer_pixel_format), extended linear with 1.0 the SDR white, which the
+/// DCP places by the EDR factor and encodes for the sink. apple-drm tags the half-float plane
+/// linear BT.709. Other outputs' framebuffers hold the output's own values.
+fn framebuffer_color(color: &ColorDescription) -> ColorDescription {
+    if hdr_luminances(color).is_some() {
+        ColorDescription {
+            primaries: ColorDescription::SRGB.primaries,
+            transfer: TransferFunction::Edr,
+            luminances: color.luminances,
+        }
+    } else {
+        *color
+    }
+}
+
+/// What an output shows. Apple's internal panels are P3-D65 and DCP shows the primary plane
+/// without gamut conversion (colour space 12, FW 0x226df0); other outputs are taken as sRGB.
+/// An HDR output is HDR10 with WindowServer's luminances of an HDR display
+/// (SLCADisplay::create_brightness_control_state): SDR white at 200 cd/m², which is apple-drm's
+/// EDR factor of an HDR mode, and the peak the EDID's maximum luminance within 48..10000, or
+/// 1000 without one.
 fn output_color(
     device: &DrmDevice,
     connector: connector::Handle,
@@ -3360,13 +3348,13 @@ fn output_color(
         .ok()
         .map(|info| info.hdr_static_metadata())
         .filter(|sink| sink.pq);
-    if let (Some(hdr), Some(sink)) = (config.hdr, sink) {
+    if let (true, Some(sink)) = (config.hdr, sink) {
         let edid = sink.desired_content_max_luminance;
         ColorDescription {
             luminances: Luminances {
                 min: 0.005,
-                max: if edid > 0. { edid } else { f32::from(hdr.peak) },
-                reference: f32::from(hdr.reference),
+                max: if edid > 0. { edid.clamp(48., 10000.) } else { 1000. },
+                reference: 200.,
             },
             ..ColorDescription::BT2100_PQ
         }
